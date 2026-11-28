@@ -27,9 +27,10 @@ import {
 //    streaming 离开守卫，审批独立于会话流不受影响）；
 // 3) run_diagnosis：同上，验证「查看诊断会话」深链。
 // 资产为 global-setup 播种的 e2e-fake-host（127.0.0.1:1，SSH 不可达）：
-// get_metrics 走库内时间序列（无数据也算成功）、batch_execute 对 safe
-// 命令 + auto_exec=false 分派为逐台待审批、run_diagnosis 引擎对不可达
-// 目标也会产出报告——均不需要真实 SSH。
+// get_metrics 走库内时间序列（无数据也算成功）、batch_execute 的
+// needs_approval 命令分派为逐台待审批（审批减负批：只读命令会直执行，
+// 不再进审批）、run_diagnosis 引擎对不可达目标也会产出报告——均不需要
+// 真实 SSH。
 
 test.use({ storageState: AUTH_STATE_FILE });
 

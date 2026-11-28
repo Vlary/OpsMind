@@ -741,7 +741,7 @@ func TestWithTx(t *testing.T) {
 	ctx := context.Background()
 
 	err := testDB.WithTx(ctx, func(tx store.Store) error {
-		_, err := tx.Users().Create(ctx, store.CreateUserParams{Username: "admin", PasswordHash: "x"})
+		_, err := tx.Users().Create(ctx, store.CreateUserParams{Username: "admin", PasswordHash: "x", Role: store.RoleAdmin})
 		return err
 	})
 	if err != nil {

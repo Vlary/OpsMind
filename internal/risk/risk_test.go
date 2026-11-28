@@ -619,8 +619,10 @@ func TestCurlPipeShellSubstitutionEscape(t *testing.T) {
 // 否则 effectiveCommand 的 path.Base 会把 "cat</rm" 的目标 "/rm" 误提取
 // 成命令名 "rm"，把无害的 cat 读文件命令误判为含 rm -rf。
 func TestOracleRedirectTargetNotCommandName(t *testing.T) {
-	// 无害形态：cat 读重定向目标文件，Classify 判 safe 是正确语义，
-	// 检测器不得报危险。
+	// 分词语义不变：目标 token 不是命令词，检测器不得报危险。级别语义
+	// 收紧（安全加固 00015：safe 命令的文件输入重定向一律降审——`cat <
+	// file` 的读取来源静态不可证，`cat file` 等价写法不受影响）：
+	// 原本 safe 的形态现在 needs_approval。
 	for _, cmd := range []string{
 		"cat</rm -rf",
 		"cat </bin/rm -rf",
@@ -628,8 +630,8 @@ func TestOracleRedirectTargetNotCommandName(t *testing.T) {
 		"cat < /rm -rf",
 	} {
 		got := Classify(cmd, OSLinux)
-		if got.Level != LevelSafe {
-			t.Errorf("Classify(%q) = %q (%s), want safe（cat 读重定向目标文件）", cmd, got.Level, got.RuleID)
+		if got.Level != LevelNeedsApproval {
+			t.Errorf("Classify(%q) = %q (%s), want needs_approval（文件输入重定向降审）", cmd, got.Level, got.RuleID)
 		}
 		if danger := dangerousCommand(got.Normalized); danger != "" {
 			t.Errorf("dangerousCommand(%q) = %q, want empty（重定向目标不是命令词）", cmd, danger)

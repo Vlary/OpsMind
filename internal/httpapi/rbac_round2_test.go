@@ -322,8 +322,9 @@ func TestUpdateUserDisplayNameOnlyAuditChangedFalse(t *testing.T) {
 }
 
 // TestAvailableGrantsEndpointScopedToCaller 覆盖第 2 轮走查 low 的 handler
-// 侧：GET /api/term|rdp/grants 只返回调用者本人的可用授权，approver/auditor
-// 没有 terminal:use 时 403（审计员只读也不能枚举他人授权）。
+// 侧：普通用户 GET /api/term|rdp/grants 只返回调用者本人的有效授权，
+// approver/auditor 没有 terminal:use 时 403（审计员只读也不能枚举他人授权）。
+// 00017：管理员（user:write）例外——看到全部用户的有效授权（撤销治理视图）。
 func TestAvailableGrantsEndpointScopedToCaller(t *testing.T) {
 	env := newTestEnv(t)
 	env.ensureRequester(t)
@@ -341,7 +342,8 @@ func TestAvailableGrantsEndpointScopedToCaller(t *testing.T) {
 	// 发起人（operator，有 terminal:use）申请 term 授权 → 由 admin 批准。
 	env.ensureRequester(t)
 	opsCookie := loginAs(t, env, testRequesterUsername, testPassword)
-	rec := doAs(env, http.MethodPost, "/api/term/grants", `{"server_id":"`+serverID+`"}`,
+	rec := doAs(env, http.MethodPost, "/api/term/grants",
+		`{"server_id":"`+serverID+`","reason":"部署排期内的例行维护"}`,
 		opsCookie, "")
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("create term grant = %d body = %s", rec.Code, rec.Body.String())
@@ -370,11 +372,12 @@ func TestAvailableGrantsEndpointScopedToCaller(t *testing.T) {
 		t.Fatalf("term grants = %+v (count=%d), want the approved grant", page.Items, page.Count)
 	}
 
-	// 管理员（不是发起人）看不到别人的授权。
+	// 管理员（user:write，00017 治理视图）：看到全部用户的有效授权，
+	// 才能在撤销前核对影响面。
 	rec = doAs(env, http.MethodGet, "/api/term/grants", "", env.cookie, "")
 	decodeBody(t, rec, &page)
-	if rec.Code != http.StatusOK || len(page.Items) != 0 {
-		t.Fatalf("admin term grants = %d %+v, want empty 200", rec.Code, page.Items)
+	if rec.Code != http.StatusOK || len(page.Items) != 1 || page.Items[0].ID != created.Approval.ID {
+		t.Fatalf("admin term grants = %d %+v, want all users' grants", rec.Code, page.Items)
 	}
 
 	// rdp 维度与 term 隔离：term grant 不出现在 rdp 列表。

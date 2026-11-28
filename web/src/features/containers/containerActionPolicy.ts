@@ -42,8 +42,10 @@ export function containerActionNeedsApproval(
       // 全部命令审批（含只读）。
       return true;
     case 'standard':
-      // 现行行为：safe 且 auto_exec 直执行；其余一律审批。
-      return !(safe && autoExecEnabled);
+      // 审批减负批（与后端 policy.go standard 列同步）：只读免审不适用于
+      // 容器动作——safe 级只有 start，它和 stop/restart 一样会改变系统状态
+      //（非只读），仍受服务器 auto_exec 硬保护；needs_approval 一律审批。
+      return safe ? !autoExecEnabled : true;
     case 'high':
       // 仅高危审批：safe 恒直执行；needs_approval 为 high 严重度（容器
       // 动作恒如此）→ 审批。

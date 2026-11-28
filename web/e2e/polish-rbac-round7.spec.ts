@@ -36,8 +36,8 @@ async function serverIDByName(page: Page, name: string): Promise<string> {
   return server?.id ?? '';
 }
 
-/** 以当前页面会话创建一台待审批的批量任务（auto_exec=false → safe 也审批）。 */
-async function createAwaitingBatch(page: Page, serverID: string, command = 'uptime') {
+/** 以当前页面会话创建一台待审批的批量任务（needs_approval 命令无论 auto_exec 都审批）。 */
+async function createAwaitingBatch(page: Page, serverID: string, command = 'systemctl restart nginx') {
   const response = await page.request.post('/api/batch/jobs', {
     headers: API_HEADERS,
     data: { command, server_ids: [serverID] },

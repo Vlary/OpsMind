@@ -172,8 +172,9 @@ test.describe('六期打磨 sprint 3：审批门限下拉可访问名', () => {
 // 4. 批量详情「编辑命令」真实链路
 // ---------------------------------------------------------------------------
 test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只读）', () => {
-  test('待审批行「编辑」→ 只读原命令 → 批准原命令执行 uptime（禁止改写）', async ({ page }) => {
-    // 建一台指向假 sshd 的服务器（auto_exec=false → 批量逐台落审批）。
+  test('待审批行「编辑」→ 只读原命令 → 批准原命令执行 systemctl restart nginx（禁止改写）', async ({ page }) => {
+    // 建一台指向假 sshd 的服务器（审批减负批：needs_approval 命令无论
+    // auto_exec 都逐台落审批——只读免审只适用于真正只读的命令）。
     const name = `e2e-batch-edit-${Date.now()}`;
     const created = await page.request.post('/api/servers', {
       headers: { Origin: ORIGIN },
@@ -194,7 +195,7 @@ test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只�
     await page.goto('/batch');
     const commandBox = page.getByPlaceholder('df -h /');
     await expect(commandBox).toBeVisible();
-    await commandBox.fill('uptime');
+    await commandBox.fill('systemctl restart nginx');
     await page.getByRole('combobox', { name: '目标服务器' }).click();
     const option = page.locator('.ant-select-item-option', { hasText: name }).first();
     for (let i = 0; i < 80 && !(await option.isVisible()); i++) {
@@ -222,7 +223,8 @@ test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只�
     await expect(modal.getByLabel('改写命令')).toHaveCount(0);
     await modal.getByRole('button', { name: '批准原命令' }).click();
 
-    // 审批按原命令 uptime 执行：假 sshd 拒绝 exec（夹具只服务终端 PTY），
+    // 审批按原命令 systemctl restart nginx 执行：假 sshd 拒绝 exec（夹具
+    // 只服务终端 PTY），
     // 因此 result 是通道失败终态——关键事实是**下发的是原命令**。
     await expect(drawer.getByText('执行失败').first()).toBeVisible({ timeout: 30_000 });
 
@@ -233,7 +235,9 @@ test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只�
     const fakeSshd = (await statusResponse.json()) as { execs?: string[] };
     // exec 命令可能带 Windows PowerShell 包装前缀（linux 无包装，逐字节即
     // 审批原命令）；用包含断言兼容通道层包装差异。
-    expect((fakeSshd.execs ?? []).some((item) => item.includes('uptime'))).toBe(true);
+    expect(
+      (fakeSshd.execs ?? []).some((item) => item.includes('systemctl restart nginx')),
+    ).toBe(true);
     expect((fakeSshd.execs ?? []).some((item) => item.includes('whoami'))).toBe(false);
 
     // API 侧：approval.edited_command 恒为空、command 为原命令；批量结果落
@@ -244,7 +248,7 @@ test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只�
       items: Array<{ id: string; command: string; server_ids: string[] }>;
     };
     const job = jobs.items.find(
-      (item) => item.command === 'uptime' && item.server_ids.includes(serverId),
+      (item) => item.command === 'systemctl restart nginx' && item.server_ids.includes(serverId),
     );
     expect(job).toBeDefined();
     const detailResponse = await page.request.get(`/api/batch/jobs/${job?.id ?? ''}`);
@@ -263,8 +267,9 @@ test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只�
     expect(row?.status).toBe('failed');
     // 通道失败（exec 被拒）——不是策略拒绝，也不是审批过期。
     expect(row?.error_code).toBe('SSH_EXEC_FAILED');
-    // Gap1 回归：审批路径的 risk_level 来自分类快照（uptime 为 safe）。
-    expect(row?.risk_level).toBe('safe');
+    // Gap1 回归：审批路径的 risk_level 来自分类快照（systemctl restart
+    // nginx 为 needs_approval / SERVICE_CHANGE）。
+    expect(row?.risk_level).toBe('needs_approval');
     const approvalResponse = await page.request.get(`/api/approvals/${row?.approval_id ?? ''}`);
     expect(approvalResponse.ok()).toBeTruthy();
     const approval = (await approvalResponse.json()) as {
@@ -272,7 +277,7 @@ test.describe('六期打磨 sprint 3：批量详情编辑入口（00012 起只�
       edited_command: string;
       status: string;
     };
-    expect(approval.command).toBe('uptime');
+    expect(approval.command).toBe('systemctl restart nginx');
     expect(approval.edited_command).toBe('');
     expect(approval.status).toBe('approved');
   });

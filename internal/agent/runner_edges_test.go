@@ -424,7 +424,14 @@ func TestServerTargetCredentialFailures(t *testing.T) {
 	}
 
 	// 无 cipher：密文存在时 decrypt 报错，通过 runSSHExec 表现为凭据不可用。
+	// 审批减负批起 safe 只读命令（uptime）在 auto_exec=false 下也直执行，凭据错误
+	// 只能在真实执行路径触发——seed 的服务器没有密码密文（空密文不解密），
+	// 这里补一段密文让 nil cipher 在 decrypt 处失败（旧路径经由「safe 未开
+	// auto_exec 需审批但审批服务缺失」间接失败，与新语义无关）。
 	st := seed(true)
+	srv0 := st.servers["s1"]
+	srv0.PasswordEncrypted = "not-a-valid-ciphertext"
+	st.servers["s1"] = srv0
 	client := &fakeLLM{steps: []scriptStep{
 		{events: toolCallEvents("ssh_exec", `{"server_id":"s1","command":"uptime"}`)},
 		{events: finalEvents("after-cred-err", llm.Usage{})},
@@ -435,9 +442,12 @@ func TestServerTargetCredentialFailures(t *testing.T) {
 	if err := r.Run(context.Background(), runInput(), func(Event) error { return nil }); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if len(st.toolCalls) != 1 || st.toolCalls[0].Status != store.ToolFailed ||
-		!strings.Contains(string(st.toolCalls[0].ErrorCode), "") {
+	// 凭据不可用必须落成明确的错误码（INTERNAL），不能只 fail 空码。
+	if len(st.toolCalls) != 1 || st.toolCalls[0].Status != store.ToolFailed {
 		t.Fatalf("toolCalls = %+v", st.toolCalls)
+	}
+	if got := string(st.toolCalls[0].ErrorCode); got != codeInternal {
+		t.Fatalf("error_code = %q, want %q（凭据不可用）", got, codeInternal)
 	}
 
 	// 非法 auth_method 直接拒绝。

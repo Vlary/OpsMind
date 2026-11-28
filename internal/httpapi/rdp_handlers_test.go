@@ -42,6 +42,25 @@ import (
 type memRdpTable struct {
 	mu   sync.Mutex
 	rows map[string]*store.RdpSession
+	// 00017：会话 → 所依据授权 id（SetGrantID 补写，测试断言用）。
+	grantIDs map[string]string
+}
+
+// SetGrantID 实现 store.RdpSessionGrantStore（00017）：rdpx.Open 不感知
+// grant，由 handler 在 Open 成功后补写，审计要求会话能回答「本次连接
+// 依据哪条授权」。grantIDs 保留给既有断言用；会话行同步回填（与生产
+// pgstore 读路径返回 grant_id 对齐）。
+func (t *memRdpTable) SetGrantID(_ context.Context, sessionID, grantID string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.grantIDs == nil {
+		t.grantIDs = make(map[string]string)
+	}
+	t.grantIDs[sessionID] = grantID
+	if s, ok := t.rows[sessionID]; ok {
+		s.GrantID = grantID
+	}
+	return nil
 }
 
 func (t *memRdpTable) Create(_ context.Context, p store.CreateRdpSessionParams) (store.RdpSession, error) {
@@ -84,6 +103,14 @@ func (t *memRdpTable) List(_ context.Context, f store.InteractiveSessionFilter) 
 			continue
 		}
 		if f.ServerID != "" && s.ServerID != f.ServerID {
+			continue
+		}
+		// 与生产 pgstore 同语义：归属过滤在 SQL 内、LIMIT 之前（契约 12.3
+		// 第 4 条——先 LIMIT 再过滤会让他人会话占满窗口）。
+		if f.UserID != "" && s.UserID != f.UserID {
+			continue
+		}
+		if f.GrantID != "" && s.GrantID != f.GrantID {
 			continue
 		}
 		items = append(items, *s)
@@ -599,6 +626,77 @@ func TestRdpCreateSuccessAndConflict(t *testing.T) {
 	}
 }
 
+// TestRdpGrantPersistentAndRevocation 覆盖 00017：RDP 授权批准后永久可用
+// （可重复开会话、不再消费）；会话行补写所依据的授权 id；管理员撤销后
+// 开会话 403（fail-closed）。
+func TestRdpGrantPermanentAndRevocation(t *testing.T) {
+	addr, connect := startGuacdStub(t)
+	env := newRdpTestEnv(t, addr)
+	env.connect = connect
+	winID := env.createServer(t, "windows", store.AuthMethodPasswordNTLM, true)
+
+	// 注入一条永久授权（grant_expires_at=NULL，请求人 admin）。
+	grantID := uuid.NewString()
+	now := time.Now().UTC()
+	holder := winID
+	kind := "rdp"
+	env.st.mu.Lock()
+	env.st.approvals[grantID] = store.Approval{
+		ID: grantID, Source: "terminal", ServerID: &holder, ServerName: "mem-server",
+		Status: store.ApprovalApproved, RequestedBy: "user-1",
+		GrantKind: &kind, RequestedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+	}
+	env.st.mu.Unlock()
+
+	// 第一次开会话 → 201；会话行记录授权 id。
+	rec := env.do(http.MethodPost, "/api/rdp/sessions", `{"server_id":"`+winID+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("open rdp session = %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Session store.RdpSession `json:"session"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	table := env.st.RdpSessions().(*memRdpTable)
+	table.mu.Lock()
+	storedGrant := table.grantIDs[out.Session.ID]
+	table.mu.Unlock()
+	if storedGrant != grantID {
+		t.Fatalf("rdp session grant = %q, want %q (00017: 会话须记录授权 id)", storedGrant, grantID)
+	}
+
+	// 关闭后用同一授权再开 → 仍 201（不再单次消费）。
+	if _, err := table.Close(context.Background(), store.CloseInteractiveSessionParams{
+		ID: out.Session.ID, Reason: "client_closed", EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("close session: %v", err)
+	}
+	rec = env.do(http.MethodPost, "/api/rdp/sessions", `{"server_id":"`+winID+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("reopen with same grant = %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := table.Close(context.Background(), store.CloseInteractiveSessionParams{
+		ID: out.Session.ID, Reason: "client_closed", EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("close session: %v", err)
+	}
+
+	// 管理员撤销 → 204；之后开会话 → 403 TERMINAL_APPROVAL_REQUIRED。
+	rec = env.do(http.MethodDelete, "/api/rdp/grants/"+grantID, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("admin revoke rdp grant = %d %s, want 204", rec.Code, rec.Body.String())
+	}
+	rec = env.do(http.MethodPost, "/api/rdp/sessions", `{"server_id":"`+winID+`"}`)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "TERMINAL_APPROVAL_REQUIRED") {
+		t.Fatalf("rdp session after revoke = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 录制 REST
 // ---------------------------------------------------------------------------
@@ -844,4 +942,130 @@ func TestRdpWSEndToEndPassthrough(t *testing.T) {
 	}
 	row, _ := table.get(sessionID)
 	t.Fatalf("session not closed after client disconnect: %+v", row)
+}
+
+// loginAsOperator 在 rdp 环境创建 operator 用户并登录（无 audit:read，
+// 供归属过滤测试使用）。
+func (e *rdpTestEnv) loginAsOperator(t *testing.T) string {
+	t.Helper()
+	e.st.mu.Lock()
+	e.st.users["rdp-operator"] = store.User{
+		ID: "user-rdp-op", Username: "rdp-operator", PasswordHash: getAdminHash(),
+		Role: store.RoleOperator, Enabled: true,
+		CreatedAt: time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC),
+	}
+	e.st.mu.Unlock()
+	body := `{"username":"rdp-operator","password":"` + testPassword + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", testOrigin)
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator login status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Header().Get("Set-Cookie")
+	parts := strings.SplitN(raw, ";", 2)
+	return strings.TrimPrefix(parts[0], sessionCookieName+"=")
+}
+
+// doAs 以指定会话发起 rdp 环境请求。
+func (e *rdpTestEnv) doAs(cookie, method, path, body string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Origin", testOrigin)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestRdpSessionListOwnRowsInSQL 覆盖契约 12.3 第 4 条（同终端路径）：
+// 非 audit:read 的归属过滤在 LIMIT 之前完成，他人会话占满窗口时本人列表
+// 不为空。
+func TestRdpSessionListOwnRowsInSQL(t *testing.T) {
+	env := newRdpTestEnv(t, "")
+	opCookie := env.loginAsOperator(t)
+	winID := env.createServer(t, "windows", store.AuthMethodPasswordNTLM, true)
+
+	tbl, _ := memRdpTables.LoadOrStore(env.st, &memRdpTable{rows: map[string]*store.RdpSession{}})
+	table := tbl.(*memRdpTable)
+	now := time.Now().UTC()
+	// operator 的会话（较旧）；他人的会话（较新，排前）。UserID 是 json:"-"
+	// 不进响应体，按会话 ID 对照。
+	own, err := table.Create(context.Background(), store.CreateRdpSessionParams{
+		ServerID: winID, UserID: "user-rdp-op", Width: 1280, Height: 800, DPI: 96, StartedAt: now.Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := table.Create(context.Background(), store.CreateRdpSessionParams{
+		ServerID: winID, UserID: "user-1", Width: 1280, Height: 800, DPI: 96, StartedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := env.doAs(opCookie, http.MethodGet, "/api/rdp/sessions?limit=1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator list: %d %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Items []store.RdpSession `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].ID != own.ID {
+		t.Fatalf("operator list items = %+v, want own row %q only", list.Items, own.ID)
+	}
+
+	// admin（audit:read）仍看全部。
+	rec = env.do(http.MethodGet, "/api/rdp/sessions", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin list: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("admin list items = %d, want 2", len(list.Items))
+	}
+}
+
+// TestRdpSessionConflictCarriesHolder 覆盖 409 冲突体（同终端路径）：
+// error.details.holder_display_name 携带占用者显示名（username 回退）。
+func TestRdpSessionConflictCarriesHolder(t *testing.T) {
+	env := newRdpTestEnv(t, "")
+	winID := env.createServer(t, "windows", store.AuthMethodPasswordNTLM, true)
+
+	tbl, _ := memRdpTables.LoadOrStore(env.st, &memRdpTable{rows: map[string]*store.RdpSession{}})
+	table := tbl.(*memRdpTable)
+	if _, err := table.Create(context.Background(), store.CreateRdpSessionParams{
+		ServerID: winID, UserID: "user-1", Width: 1280, Height: 800, DPI: 96, StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := env.do(http.MethodPost, "/api/rdp/sessions", `{"server_id":"`+winID+`","grant_id":"`+env.grant(t, winID, "rdp")+`"}`)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "RDP_SESSION_EXISTS") {
+		t.Fatalf("conflict: %d %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error struct {
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := body.Error.Details["holder_display_name"].(string); got != "admin" {
+		t.Fatalf("holder_display_name = %v, want admin", body.Error.Details["holder_display_name"])
+	}
 }

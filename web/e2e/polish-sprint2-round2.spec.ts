@@ -72,12 +72,20 @@ test.describe('审计页按动作筛选支持关键词过滤', () => {
 
     // 清空过滤词后可重新搜索（不依赖全量列表渲染：下拉是虚拟滚动，
     // 清空后滚动位置不定，首项可能不在渲染窗口，改为再次键入短词验证）。
-    // label 含「登录」的恰好 4 项：登录成功/登录失败/退出登录/登录限流。
+    // label 含「登录」的恰好 6 项：登录成功/登录失败/退出登录/登录限流，
+    // 以及 00017 新增的「与邀请创建者同 IP 登录」「吊销全部登录会话」。
     await page.keyboard.press('Control+a');
     await page.keyboard.press('Delete');
     await page.keyboard.type('登录');
-    await expect(options).toHaveCount(4);
-    for (const label of ['登录成功', '登录失败', '退出登录', '登录限流']) {
+    await expect(options).toHaveCount(6);
+    for (const label of [
+      '登录成功',
+      '登录失败',
+      '退出登录',
+      '登录限流',
+      '与邀请创建者同 IP 登录',
+      '吊销全部登录会话',
+    ]) {
       await expect(options.filter({ hasText: label })).toBeVisible();
     }
     await page.keyboard.press('Escape');

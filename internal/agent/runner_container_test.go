@@ -2,8 +2,9 @@
 // 运行时前置（” 先探测写回；none/containerd/network_device →
 // CONTAINER_UNSUPPORTED）、固定只读模板命令与解析、错误码映射
 // （CONTAINER_NOT_FOUND/CONTAINER_CLI_FAILED）、container_action 分级与
-// 审批链（start=safe 直通仅当 auto_exec_enabled；stop/restart=CONTAINER_CHANGE；
-// 审批命令即执行命令逐字节一致；denied/expired 不执行；container.action 审计）。
+// 审批链（start=safe 但非只读：auto_exec 开启才直执行、关闭时进审批；
+// stop/restart=CONTAINER_CHANGE 恒审批；审批命令即执行命令逐字节一致；
+// denied/expired 不执行；container.action 审计）。
 package agent
 
 import (
@@ -288,6 +289,8 @@ func TestContainerImageList(t *testing.T) {
 }
 
 func TestContainerActionStartSafeDirect(t *testing.T) {
+	// 自动执行开启时 start 直执行（safe+非只读+auto_exec=true → 直执行，
+	// 不经审批——approvals 未注入，走审批分支会以 INTERNAL 失败）。
 	st := seedContainerServer(t, store.ContainerRuntimeDocker, true)
 	client := &fakeLLM{steps: containerToolScript(ToolContainerAction, `{"server_id":"s1","container_id":"pg","action":"start"}`)}
 	// 审计 writer 需启动并在断言前 Flush（异步批量落库）。
@@ -403,7 +406,10 @@ func TestContainerActionDeniedNotExecuted(t *testing.T) {
 }
 
 func TestContainerActionStartAlsoApprovedWhenAutoExecOff(t *testing.T) {
-	// auto_exec_enabled=false：safe 也审批（与 ssh_exec 语义一致，契约 7.2）。
+	// auto_exec_enabled=false：start 归 safe 但改变容器状态（非只读），
+	// standard 档只读免审不适用——仍创建审批（与手工 `docker start pg`
+	// 同口径）；stop/restart 归 needs_approval 恒审批
+	//（见 TestContainerActionStopApprovalChain）。
 	st := seedContainerServer(t, store.ContainerRuntimeDocker, false)
 	client := &fakeLLM{steps: containerToolScript(ToolContainerAction, `{"server_id":"s1","container_id":"pg","action":"start"}`)}
 	ap := &fakeApprovals{waitStatus: store.ApprovalApproved}
@@ -425,7 +431,7 @@ func TestContainerActionStartAlsoApprovedWhenAutoExecOff(t *testing.T) {
 		t.Fatalf("result = %+v", tr)
 	}
 	if len(ap.created) != 1 || ap.created[0].Command != "docker start pg" {
-		t.Fatalf("safe with auto_exec off must create approval, created = %+v", ap.created)
+		t.Fatalf("start with auto_exec off must create approval, created = %+v", ap.created)
 	}
 }
 

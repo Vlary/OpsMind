@@ -690,3 +690,67 @@ func TestContainerDirectExecutionAuditsApprovalMode(t *testing.T) {
 		t.Fatalf("container.action audit missing: %+v", env.st.auditLogs)
 	}
 }
+
+// TestContainerStartNeedsApprovalWhenAutoExecOff：start 是 safe 但非只读
+// （ReadOnly 恒 false，standard 档只读免审不适用），服务器 auto_exec 关闭时
+// 仍进审批、不执行——与 AI 工具路径的
+// TestContainerActionStartAlsoApprovedWhenAutoExecOff（internal/agent）同口径，
+// 锁定 REST 路径不回退成直执行。
+func TestContainerStartNeedsApprovalWhenAutoExecOff(t *testing.T) {
+	env := newTestEnv(t)
+	id := seedContainerServerForAPI(t, env, store.ContainerRuntimeDocker, store.DeviceKindServer)
+	env.sshExec.execFn = dockerRouteExec("", 0)
+
+	rec := env.do(http.MethodPost, "/api/servers/"+id+"/containers/9f2ca3c1/action", `{"action":"start"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("action status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var actionBody struct {
+		Approval store.Approval `json:"approval"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &actionBody); err != nil {
+		t.Fatal(err)
+	}
+	ap := actionBody.Approval
+	if ap.Source != "console" || ap.Status != store.ApprovalPending {
+		t.Fatalf("approval = %+v, want source=console pending", ap)
+	}
+	if ap.Command != "docker start 9f2ca3c1" {
+		t.Fatalf("command = %q, want fixed byte-exact command", ap.Command)
+	}
+	if ap.RuleID != "CONTAINER_CHANGE" || ap.RiskLevel != "safe" {
+		t.Fatalf("rule = %q/%q, want CONTAINER_CHANGE/safe", ap.RuleID, ap.RiskLevel)
+	}
+	if len(env.sshExec.calls) != 0 {
+		t.Fatalf("auto_exec off 时 start 不得直接执行, calls = %+v", env.sshExec.calls)
+	}
+}
+
+// TestContainerStartDirectExecWhenAutoExecOn：standard 档（夹具默认无
+// approval.mode setting）+ auto_exec 开启时 start（safe）直接执行、不建审批
+// ——safe 但非只读的免审条件是 auto_exec 开关本身。
+func TestContainerStartDirectExecWhenAutoExecOn(t *testing.T) {
+	env := newTestEnv(t)
+	id := seedContainerServerForAPI(t, env, store.ContainerRuntimeDocker, store.DeviceKindServer)
+	env.st.mu.Lock()
+	srv := env.st.servers[id]
+	srv.AutoExecEnabled = true
+	env.st.servers[id] = srv
+	env.st.mu.Unlock()
+	env.sshExec.execFn = dockerRouteExec("c1d2\n", 0)
+
+	rec := env.do(http.MethodPost, "/api/servers/"+id+"/containers/c1d2e3f4a5b6/action", `{"action":"start"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("action = %d %s", rec.Code, rec.Body.String())
+	}
+	body := decodeBodyMap(t, rec)
+	if body["approval"] != nil {
+		t.Fatalf("auto_exec on 时 start 必须直执行（approval=null），got %v", body["approval"])
+	}
+	if body["execution"] == nil {
+		t.Fatalf("auto_exec on 时 start 必须返回 execution: %v", body)
+	}
+	if len(env.sshExec.calls) != 1 || env.sshExec.calls[0].Command != "docker start c1d2e3f4a5b6" {
+		t.Fatalf("exec calls = %+v", env.sshExec.calls)
+	}
+}

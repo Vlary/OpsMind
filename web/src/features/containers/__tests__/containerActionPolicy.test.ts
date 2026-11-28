@@ -13,9 +13,11 @@ import { describe, expect, it } from 'vitest';
 import { containerActionNeedsApproval } from '../containerActionPolicy';
 
 describe('containerActionNeedsApproval（契约 2.11 约定 2 矩阵的容器动作切片）', () => {
-  it('start（safe）', () => {
+  it('start（safe，非只读）', () => {
     expect(containerActionNeedsApproval('all', true, 'start')).toBe(true);
     expect(containerActionNeedsApproval('all', false, 'start')).toBe(true);
+    // 审批减负批：standard 的只读免审不适用于 start（非只读动作）——仍受
+    // 服务器 auto_exec 硬保护（与后端 policy.go standard 列同步）。
     expect(containerActionNeedsApproval('standard', true, 'start')).toBe(false);
     expect(containerActionNeedsApproval('standard', false, 'start')).toBe(true);
     expect(containerActionNeedsApproval('high', true, 'start')).toBe(false);

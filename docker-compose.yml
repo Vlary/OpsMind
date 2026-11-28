@@ -65,7 +65,13 @@ services:
       AIOPS_DATABASE_URL: postgres://aiops:aiops@db:5432/aiops?sslmode=disable
       # 浏览器从宿主机 18081 访问，Origin 校验必须与对外端口一致。
       AIOPS_ALLOWED_ORIGINS: ${AIOPS_ALLOWED_ORIGINS:-http://localhost:18081}
+      # 默认值只适合在本机浏览器访问；经域名/IP 对外提供时必须用环境变量
+      # 覆盖（如 https://opsmind.example.com），否则邀请/密码重置链接拼出
+      # 的 localhost 地址对其他人不可用。
       AIOPS_PUBLIC_ORIGIN: ${AIOPS_PUBLIC_ORIGIN:-http://localhost:18081}
+      # 命令类审批（对话/控制台）的等待窗口；策略放宽与批量审批取
+      # max(本值, 30 分钟)。默认 120s。
+      AIOPS_APPROVAL_TTL: ${AIOPS_APPROVAL_TTL:-120s}
       AIOPS_WEB_DIR: /app/web/dist
       AIOPS_DATA_DIR: /app/data
       # 留空时首次启动自动生成 24 字符随机密码并打印到容器 stdout（仅一次）；
@@ -79,10 +85,10 @@ services:
       # 不用 RDP 的部署可整体移除 guacd 服务与本条依赖。
       AIOPS_GUACD_ADDR: guacd:4822
       AIOPS_RDP_RECORDINGS_DIR: /app/rdp-recordings
-      # invite/reset token 的 SMTP 通道（RBAC 必需）。不在这里透传时，
-      # 按 README 起的 compose 实例无法创建第二个账号，POST /api/users 恒
-      # 503 DELIVERY_UNAVAILABLE（走查第 3 轮 low）。全部留空 = 无通道，
-      # 行为与之前一致；配置后 587 走 STARTTLS、465 走 implicit TLS。
+      # invite/reset 链接的 SMTP 投递通道（可选）。全部留空 = 无通道：
+      # 网页建号与邮件重置返回 503 DELIVERY_UNAVAILABLE，但可用主机侧
+      # `aiops user invite` / `aiops admin reset`（不依赖 SMTP）。
+      # 配置后 587 走 STARTTLS、465 走 implicit TLS。
       AIOPS_SMTP_HOST: ${AIOPS_SMTP_HOST:-}
       AIOPS_SMTP_PORT: ${AIOPS_SMTP_PORT:-587}
       AIOPS_SMTP_USERNAME: ${AIOPS_SMTP_USERNAME:-}

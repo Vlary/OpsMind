@@ -13,8 +13,9 @@ import (
 	"aiops/internal/store"
 )
 
-// TestTerminalGrantFlow 覆盖 00012 JIT grant 全链路（评审 high）：
-// 申请 → 他人批准 → 单次消费；无 grant/重复消费/类型不匹配均 403。
+// TestTerminalGrantFlow 覆盖 00012/00017 JIT grant 全链路：
+// 申请（必填 reason）→ 他人批准 → 授权永久可用（可重复开会话、不再单次
+// 消费）；无 grant/跨服务器/类型不匹配均 403，会话行记录所依据的授权 id。
 func TestTerminalGrantFlow(t *testing.T) {
 	env := newTermTestEnv(t)
 	serverID := env.createServer(t, "linux", store.AuthMethodPassword)
@@ -26,8 +27,15 @@ func TestTerminalGrantFlow(t *testing.T) {
 		t.Fatalf("session without grant = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 申请 grant → 202，source=terminal/grant_kind=term。
+	// 申请 grant 缺 reason → 400（00017：申请理由必填）。
 	rec = env.do(http.MethodPost, "/api/term/grants", `{"server_id":"`+serverID+`"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("grant without reason = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 申请 grant → 202，source=terminal/grant_kind=term，reason 落审批记录。
+	rec = env.do(http.MethodPost, "/api/term/grants",
+		`{"server_id":"`+serverID+`","reason":"升级内核需登录 web-1"}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("request grant = %d %s", rec.Code, rec.Body.String())
 	}
@@ -45,7 +53,16 @@ func TestTerminalGrantFlow(t *testing.T) {
 		*created.Approval.GrantKind != "term" || created.Grant.GrantKind != "term" {
 		t.Fatalf("grant = %+v", created)
 	}
+	if created.Approval.Reason != "升级内核需登录 web-1" {
+		t.Fatalf("approval reason = %q, want persisted request reason", created.Approval.Reason)
+	}
 	grantID := created.Approval.ID
+
+	// 审批详情接口能返回申请理由（审批者据此判断是否放行）。
+	rec = env.do(http.MethodGet, "/api/approvals/"+grantID, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "升级内核需登录 web-1") {
+		t.Fatalf("approval detail reason = %d %s", rec.Code, rec.Body.String())
+	}
 
 	// 发起人自审 → 403，审批保持 pending。
 	rec = env.do(http.MethodPost, "/api/approvals/"+grantID+"/decide", `{"decision":"approve"}`)
@@ -66,19 +83,46 @@ func TestTerminalGrantFlow(t *testing.T) {
 		t.Fatalf("approve grant = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 消费成功 → 201。
+	// 批准后授权永久可用：不带 grant_id 开会话 → 201（00017 起不再要求携带）。
+	rec = env.do(http.MethodPost, "/api/term/sessions", `{"server_id":"`+serverID+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("open session with grant = %d %s", rec.Code, rec.Body.String())
+	}
+	var first struct {
+		Session store.TerminalSession `json:"session"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	// 会话行记录所依据的授权 id（审计要求，契约 12.3 第 12 条）。
+	stored, err := env.st.TerminalSessions().Get(context.Background(), first.Session.ID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if stored.GrantID != grantID {
+		t.Fatalf("session grant_id = %q, want %q", stored.GrantID, grantID)
+	}
+
+	// 同一授权再次开会话 → 仍 201（不再单次消费；同服务器 409 由会话
+	// 占位决定，先关掉第一条再验证复用）。
+	if _, err := env.st.TerminalSessions().Close(context.Background(), store.CloseInteractiveSessionParams{
+		ID: first.Session.ID, Reason: "client_closed", EndedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("close session: %v", err)
+	}
 	rec = env.do(http.MethodPost, "/api/term/sessions", `{"server_id":"`+serverID+`","grant_id":"`+grantID+`"}`)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("consume grant = %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("reuse grant (legacy grant_id) = %d %s", rec.Code, rec.Body.String())
 	}
-	// 单次消费：换一台服务器复用同一 grant → 403。
+
+	// 授权绑定服务器：换一台服务器复用同一 grant → 403（不能跨服务器）。
 	rec = env.do(http.MethodPost, "/api/term/sessions", `{"server_id":"`+otherServer+`","grant_id":"`+grantID+`"}`)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "TERMINAL_APPROVAL_REQUIRED") {
-		t.Fatalf("reuse grant = %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("cross-server grant = %d %s", rec.Code, rec.Body.String())
 	}
 
 	// grant_kind 不匹配：申请 rdp grant 用于 term 会话 → 403 MISMATCH。
-	rec = env.do(http.MethodPost, "/api/rdp/grants", `{"server_id":"`+otherServer+`"}`)
+	rec = env.do(http.MethodPost, "/api/rdp/grants", `{"server_id":"`+otherServer+`","reason":"排查 RDP 黑屏"}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("request rdp grant = %d %s", rec.Code, rec.Body.String())
 	}

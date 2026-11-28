@@ -28,6 +28,7 @@ type rdpSessionStore struct{ q querier }
 func (s *Store) RdpSessions() store.RdpSessionStore { return rdpSessionStore{q: s.q} }
 
 const rdpSessionColumns = `t.id::text, t.server_id::text, coalesce(s.name, ''), t.user_id::text,
+	coalesce(t.grant_id::text, ''),
 	t.width, t.height, t.dpi, t.status, t.ended_reason, t.recording_file,
 	t.bytes_written, t.started_at, t.last_activity_at, t.ended_at,
 	t.created_at, t.updated_at`
@@ -40,7 +41,7 @@ const rdpSessionFrom = ` FROM rdp_sessions t` + rdpSessionJoin
 
 func scanRdpSession(row pgx.Row) (store.RdpSession, error) {
 	var t store.RdpSession
-	err := row.Scan(&t.ID, &t.ServerID, &t.ServerName, &t.UserID,
+	err := row.Scan(&t.ID, &t.ServerID, &t.ServerName, &t.UserID, &t.GrantID,
 		&t.Width, &t.Height, &t.DPI, &t.Status, &t.EndedReason, &t.RecordingFile,
 		&t.BytesWritten, &t.StartedAt, &t.LastActivityAt, &t.EndedAt,
 		&t.CreatedAt, &t.UpdatedAt)
@@ -85,7 +86,7 @@ func (s rdpSessionStore) List(ctx context.Context, f store.InteractiveSessionFil
 		return nil, err
 	}
 	where := []string{"TRUE"}
-	args := make([]any, 0, 3)
+	args := make([]any, 0, 4)
 	if f.Status != "" {
 		args = append(args, string(f.Status))
 		where = append(where, fmt.Sprintf("t.status = $%d", len(args)))
@@ -93,6 +94,16 @@ func (s rdpSessionStore) List(ctx context.Context, f store.InteractiveSessionFil
 	if f.ServerID != "" {
 		args = append(args, f.ServerID)
 		where = append(where, fmt.Sprintf("t.server_id = $%d::uuid", len(args)))
+	}
+	// 契约 12.3 第 4 条：归属过滤在 SQL 内、LIMIT 之前完成（同 terminal_sessions）。
+	if f.UserID != "" {
+		args = append(args, f.UserID)
+		where = append(where, fmt.Sprintf("t.user_id = $%d::uuid", len(args)))
+	}
+	// 00017：按来源授权过滤（撤销授权后关闭其建立的会话用）。
+	if f.GrantID != "" {
+		args = append(args, f.GrantID)
+		where = append(where, fmt.Sprintf("t.grant_id = $%d::uuid", len(args)))
 	}
 	args = append(args, n)
 	query := `SELECT ` + rdpSessionColumns + rdpSessionFrom + `
@@ -174,4 +185,18 @@ func (s rdpSessionStore) CountActiveByServer(ctx context.Context, serverID strin
 	return n, mapError(err)
 }
 
-var _ store.RdpSessionStore = rdpSessionStore{}
+// SetGrantID 把会话所依据的 terminal grant id 补写到会话行（00017，契约
+// 12.3 第 12 条：会话审计要能回答「本次连接依据哪条授权」）。rdpx.Open
+// 不感知 grant，由 httpapi 在 Open 成功后补写；行已 closed 等竞态只影响
+// 审计完整性，不算错误。
+func (s rdpSessionStore) SetGrantID(ctx context.Context, sessionID, grantID string) error {
+	_, err := s.q.Exec(ctx,
+		`UPDATE rdp_sessions SET grant_id = $1::uuid WHERE id = $2::uuid`,
+		grantID, sessionID)
+	return mapError(err)
+}
+
+var (
+	_ store.RdpSessionStore      = rdpSessionStore{}
+	_ store.RdpSessionGrantStore = rdpSessionStore{}
+)

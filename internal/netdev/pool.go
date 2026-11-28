@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -141,6 +142,14 @@ var _ Executor = (*Pool)(nil)
 func (p *Pool) Execute(ctx context.Context, t Target, req RunRequest) (RunResult, error) {
 	if req.Command == "" {
 		return RunResult{}, errors.New("netdev: empty command")
+	}
+	// 纵深防御（risk 分册之外的第二道闸）：写入流程把命令原文整体交给
+	// PTY（sendLine 仅在末尾追加 CRLF，不检查内容），命令体内含换行即把
+	// 第二条命令直接带进设备 CLI。本执行器一次只执行一条命令（契约 2.8
+	// 约定 2），TrimSpace 后内部仍含 \r/\n 一律拒绝——sendLine 追加的
+	// 行尾 CRLF 不在检查范围内。
+	if strings.ContainsAny(strings.TrimSpace(req.Command), "\r\n") {
+		return RunResult{}, errors.New("netdev: command contains CR/LF; multiline commands are rejected")
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {

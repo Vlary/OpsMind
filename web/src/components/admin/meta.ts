@@ -173,6 +173,10 @@ export const AUDIT_ACTIONS: SelectOption[] = [
   { value: 'auth.rate_limited', label: '登录限流' },
   { value: 'auth.password_changed', label: '修改密码成功' },
   { value: 'auth.password_change_failed', label: '修改密码失败' },
+  // 00017 安全审计：登录 IP 与邀请创建者相同（疑似自己给自己发邀请）的
+  // 留痕，以及创建者同 IP 兑换被拒（SELF_REDEEM_FORBIDDEN 的审计侧写）。
+  { value: 'auth.login_same_ip_as_creator', label: '与邀请创建者同 IP 登录' },
+  { value: 'auth.invite_redeem_self_rejected', label: '创建者同 IP 兑换被拒' },
   { value: 'server.create', label: '新增服务器' },
   { value: 'server.update', label: '更新服务器' },
   { value: 'server.delete', label: '删除服务器' },
@@ -269,14 +273,22 @@ export const AUDIT_ACTIONS: SelectOption[] = [
   // 第 5 轮走查：同名未激活账号重发邀请（旧链接作废 + 新 token 签发）。
   { value: 'user.invite_resent', label: '重发邀请' },
   { value: 'user.sessions_revoked', label: '吊销用户会话' },
+  // 00017：管理员后台/离线重置流程吊销某账号全部登录会话（offline.go）。
+  { value: 'sessions.revoked_all', label: '吊销全部登录会话' },
   { value: 'authz.denied', label: '权限拒绝' },
   { value: 'approval.requester_denied', label: '审批发起人已失效' },
   { value: 'rbac_single_admin_warning', label: '单管理员降级告警' },
   { value: 'terminal.grant_requested', label: '申请终端授权' },
   { value: 'terminal.grant_approved', label: '批准终端授权' },
-  { value: 'terminal.grant_consumed', label: '消费终端授权' },
+  // 00017 授权模型：「消费」语义已变——grant_consumed 现在表示凭已批准的
+  // 授权成功开启会话；grant_released 今后不再产生但历史数据仍在，保留文案。
+  { value: 'terminal.grant_consumed', label: '凭授权开启会话' },
   { value: 'terminal.grant_released', label: '授权使用落空已回滚' },
   { value: 'terminal.grant_expired', label: '终端授权过期' },
+  // 00017：管理员撤销终端/RDP 授权（DELETE …/grants/{id}，与撤销同一事务），
+  // 以及终端录制初始化失败（termx 封盘失败留痕，契约 12.3 第 19 条）。
+  { value: 'terminal.grant_revoked', label: '撤销终端/RDP 授权' },
+  { value: 'terminal.record_failed', label: '终端录制初始化失败' },
   { value: 'policy.change_requested', label: '申请策略变更' },
   { value: 'policy.change_applied', label: '策略变更生效' },
   { value: 'audit.verify', label: '审计链校验' },

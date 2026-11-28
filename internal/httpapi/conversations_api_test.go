@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -382,5 +384,169 @@ func TestConversationListCursorPagination(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("conversations %s status = %d", bad, rec.Code)
 		}
+	}
+}
+
+// TestConversationDeleteAuditCarriesCascadeCounts 覆盖删除审计明细：owner
+// 删除会话级联清理 messages/tool_calls/chat 审批，conversation.delete 的
+// detail 必须带会话 id、标题（截断）与三类被删行数——审计只加不改，
+// 删除后无行可查，此前只有 id 无明细的删除审计无法回答「删掉了多少」。
+func TestConversationDeleteAuditCarriesCascadeCounts(t *testing.T) {
+	env := newTestEnv(t)
+	id := createConversation(t, env)
+	now := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+
+	// 注入将被级联清理的行：3 条消息、2 个工具调用、1 条 chat 审批。
+	for i := 0; i < 3; i++ {
+		if _, err := env.st.Messages().Create(context.Background(), store.CreateMessageParams{
+			ConversationID: id, Role: store.RoleUser, Content: "m", CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := env.st.ToolCalls().Create(context.Background(), store.CreateToolCallParams{
+			ConversationID: id, Name: "ssh_exec", RiskLevel: "safe", StartedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := env.st.Approvals().Create(context.Background(), store.CreateApprovalParams{
+		ConversationID: &id, Source: "chat", Command: "uptime", RiskLevel: "safe",
+		ExpiresAt: now.Add(time.Hour), CreatedAt: now, RequestedBy: "user-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := env.do(http.MethodDelete, "/api/conversations/"+id, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// 审计经 audit.Writer worker 异步落库，Flush 等待队列消费完。
+	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := env.auditW.Flush(flushCtx); err != nil {
+		t.Fatalf("audit flush: %v", err)
+	}
+	env.st.mu.Lock()
+	var got *store.AuditLog
+	for i := range env.st.auditLogs {
+		if env.st.auditLogs[i].Action == "conversation.delete" && env.st.auditLogs[i].ResourceID == id {
+			got = &env.st.auditLogs[i]
+		}
+	}
+	env.st.mu.Unlock()
+	if got == nil {
+		t.Fatal("conversation.delete audit row missing")
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(got.Detail, &detail); err != nil {
+		t.Fatalf("unmarshal audit detail: %v", err)
+	}
+	if detail["conversation_id"] != id {
+		t.Fatalf("detail.conversation_id = %v", detail["conversation_id"])
+	}
+	if detail["title"] != "测试会话" {
+		t.Fatalf("detail.title = %v", detail["title"])
+	}
+	if detail["messages"] != float64(3) || detail["tool_calls"] != float64(2) || detail["approvals"] != float64(1) {
+		t.Fatalf("cascade counts = %v, want messages=3 tool_calls=2 approvals=1", detail)
+	}
+	if _, has := detail["counts_truncated"]; has {
+		t.Fatalf("counts_truncated must be absent for exact counts: %v", detail)
+	}
+}
+
+// TestConversationDeleteAuditTruncatesLongTitle 验证超长标题在审计明细里
+// 截断（审计行体积有界；100 rune + "…"）。
+func TestConversationDeleteAuditTruncatesLongTitle(t *testing.T) {
+	env := newTestEnv(t)
+	longTitle := strings.Repeat("标", 200)
+	rec := env.do(http.MethodPost, "/api/conversations", `{"title":"`+longTitle+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var conv struct {
+		ID string `json:"id"`
+	}
+	decodeBody(t, rec, &conv)
+
+	if rec = env.do(http.MethodDelete, "/api/conversations/"+conv.ID, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d", rec.Code)
+	}
+	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := env.auditW.Flush(flushCtx); err != nil {
+		t.Fatalf("audit flush: %v", err)
+	}
+	env.st.mu.Lock()
+	var detailRaw json.RawMessage
+	for i := range env.st.auditLogs {
+		if env.st.auditLogs[i].Action == "conversation.delete" && env.st.auditLogs[i].ResourceID == conv.ID {
+			detailRaw = env.st.auditLogs[i].Detail
+		}
+	}
+	env.st.mu.Unlock()
+	var detail map[string]any
+	if err := json.Unmarshal(detailRaw, &detail); err != nil {
+		t.Fatalf("unmarshal audit detail %q: %v", string(detailRaw), err)
+	}
+	title, _ := detail["title"].(string)
+	runes := []rune(title)
+	if len(runes) != 101 || !strings.HasSuffix(title, "…") {
+		t.Fatalf("truncated title = %d runes %q, want 101 runes with … suffix", len(runes), title)
+	}
+}
+
+// TestConversationDeleteAuditCountsBeyondPageAreExact 覆盖 conversation.delete
+// 审计的级联计数：存储层聚合计数（CountCascade）后没有页上限——超过旧
+// 分页口径一页的行数也必须精确计入，counts_truncated 不再出现（旧行为
+// 按页拉取、满页即标注截断，200 条之外会漏计）。replayPageSize=200，
+// 注入 replayPageSize+5 条 pending 审批。
+func TestConversationDeleteAuditCountsBeyondPageAreExact(t *testing.T) {
+	env := newTestEnv(t)
+	id := createConversation(t, env)
+	now := time.Date(2026, 11, 27, 8, 0, 0, 0, time.UTC)
+
+	const approvals = replayPageSize + 5
+	for i := 0; i < approvals; i++ {
+		if _, err := env.st.Approvals().Create(context.Background(), store.CreateApprovalParams{
+			ConversationID: &id, Source: "chat", Command: "uptime", RiskLevel: "safe",
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now, RequestedBy: "user-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec := env.do(http.MethodDelete, "/api/conversations/"+id, "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := env.auditW.Flush(flushCtx); err != nil {
+		t.Fatalf("audit flush: %v", err)
+	}
+	env.st.mu.Lock()
+	var got *store.AuditLog
+	for i := range env.st.auditLogs {
+		if env.st.auditLogs[i].Action == "conversation.delete" && env.st.auditLogs[i].ResourceID == id {
+			got = &env.st.auditLogs[i]
+		}
+	}
+	env.st.mu.Unlock()
+	if got == nil {
+		t.Fatal("conversation.delete audit row missing")
+	}
+	var detail map[string]any
+	if err := json.Unmarshal(got.Detail, &detail); err != nil {
+		t.Fatalf("unmarshal audit detail: %v", err)
+	}
+	if gotApprovals, _ := detail["approvals"].(float64); gotApprovals != float64(approvals) {
+		t.Fatalf("detail.approvals = %v, want %d (exact count beyond page cap)", detail["approvals"], approvals)
+	}
+	if _, has := detail["counts_truncated"]; has {
+		t.Fatalf("counts_truncated must be absent for exact aggregate counts: %v", detail)
 	}
 }

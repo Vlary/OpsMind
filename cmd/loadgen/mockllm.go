@@ -14,9 +14,10 @@ import (
 //
 // 行为固定两轮：
 //  1. 最后一条上游消息不是 tool 结果时，返回一次 ssh_exec 工具调用
-//     （指向 bootstrap 创建的假服务器）——服务端风险路由会对它发出
-//     approval_required，loadgen 自动批准后 SSH 失败（端口不可达），
-//     工具结果回填；
+//     （指向 bootstrap 创建的假服务器），命令是 needs_approval 级的
+//     systemctl restart nginx——任何门限与 auto_exec 开关下都需审批，
+//     服务端发出 approval_required，loadgen 自动批准后 SSH 失败
+//     （端口不可达），工具结果回填；
 //  2. 收到 tool 结果后，按 tokenDelay 逐 token 流出最终文本，模拟
 //     真实的逐 token SSE。
 type mockLLM struct {
@@ -111,8 +112,9 @@ func (m *mockLLM) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if lastRole != "tool" {
-		// 第一轮：ssh_exec 工具调用。uptime 是 safe 命令，但假服务器
-		// auto_exec_enabled=false，服务端必然发出 approval_required。
+		// 第一轮：ssh_exec 工具调用。systemctl restart nginx 是
+		// needs_approval（SERVICE_CHANGE），任何门限与 auto_exec 开关下
+		// 都进审批，服务端必然发出 approval_required。
 		serverID, _ := m.serverID.Load().(string)
 		if serverID == "" {
 			// bootstrap 尚未完成时的兜底：无参 list_servers。
@@ -125,7 +127,7 @@ func (m *mockLLM) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}, nil))
 		} else {
 			args, _ := json.Marshal(map[string]any{
-				"server_id": serverID, "command": "uptime", "timeout_seconds": 5,
+				"server_id": serverID, "command": "systemctl restart nginx", "timeout_seconds": 5,
 			})
 			writeFrame(chunkHeader(map[string]any{
 				"role": "assistant",

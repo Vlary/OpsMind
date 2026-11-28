@@ -225,6 +225,17 @@ func (f *fakeRdpStore) Get(_ context.Context, id string) (store.RdpSession, erro
 }
 
 func (f *fakeRdpStore) List(_ context.Context, flt store.InteractiveSessionFilter) ([]store.RdpSession, error) {
+	// limit 语义对齐 postgres pageLimit：0 取默认，超上限（200）返回
+	// ErrInvalid——宽容降级会掩盖调用方传超限 limit 的缺陷（00017
+	// CloseByGrant 曾传 RevokeBatchSize=500，单测通过、postgres 上撤销
+	// 静默失效）。
+	limit := flt.Limit
+	if limit == 0 {
+		limit = 50
+	}
+	if limit < 0 || limit > 200 {
+		return nil, store.ErrInvalid
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	items := make([]store.RdpSession, 0)
@@ -235,7 +246,13 @@ func (f *fakeRdpStore) List(_ context.Context, flt store.InteractiveSessionFilte
 		if flt.ServerID != "" && s.ServerID != flt.ServerID {
 			continue
 		}
+		if flt.GrantID != "" && s.GrantID != flt.GrantID {
+			continue
+		}
 		items = append(items, *s)
+	}
+	if len(items) > limit {
+		items = items[:limit]
 	}
 	return items, nil
 }
@@ -699,8 +716,15 @@ func TestOpenValidations(t *testing.T) {
 	if _, err := g.Open(ctx, ok, "u", 1280, 800, 96); err != nil {
 		t.Fatalf("first open: %v", err)
 	}
-	if _, err := g.Open(ctx, ok, "u", 1280, 800, 96); !errors.Is(err, ErrSessionExists) {
-		t.Fatalf("second open err = %v", err)
+	_, existsErr := g.Open(ctx, ok, "u", 1280, 800, 96)
+	if !errors.Is(existsErr, ErrSessionExists) {
+		t.Fatalf("second open err = %v", existsErr)
+	}
+	// ExistsError 携带 server_id（httpapi 409 冲突体补占用者显示名用）；
+	// 与哨兵 errors.Is 兼容（老式裸哨兵比较路径不受影响）。
+	var exists *ExistsError
+	if !errors.As(existsErr, &exists) || exists.ServerID != ok.ID {
+		t.Fatalf("exists err = %v, want ExistsError with server_id %s", existsErr, ok.ID)
 	}
 	// 全局上限（MaxSessions=2，另一台服务器）。
 	other := store.Server{ID: "w4", OS: store.ServerOSWindows, AuthMethod: store.AuthMethodPasswordNTLM, PasswordEncrypted: "enc"}
@@ -1100,6 +1124,65 @@ func TestCloseByUser(t *testing.T) {
 	defer cancel()
 	f.gateway.CloseByUser(ctx, "user-cbu", reasonError)
 	waitForRow(t, f.rdp, s.ID, reasonError)
+}
+
+// TestCloseByGrantEndsSessions 00017：撤销授权即时生效——由该 grant 建立
+// 的 live 会话（已 Attach 的 WS）被关闭（ended_reason=grant_revoked），
+// 其它授权的会话不受影响；不在进程内的 active 行（重启残留孤儿）直接关闭。
+// grant_id 由 httpapi 在 Open 后补写，测试直接写 fake 行模拟补写完成态。
+func TestCloseByGrantEndsSessions(t *testing.T) {
+	f := newTestFixture(t, Config{}, func(conn net.Conn, r *bufio.Reader) {
+		_, _ = io.Copy(io.Discard, r)
+	})
+	grantID := uuid.NewString()
+	otherGrant := uuid.NewString()
+	s, err := f.gateway.Open(context.Background(), f.server, "user-cbg", 1280, 800, 96)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	ws := newFakeWSConn()
+	if err := f.gateway.Attach(ws, s.ID, "user-cbg", "req-cbg", testSessionIP); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	// 模拟 httpapi 在 Open 后补写 grant_id（rdpx.Open 不感知 grant）。
+	f.rdp.mu.Lock()
+	f.rdp.rows[s.ID].GrantID = grantID
+	f.rdp.mu.Unlock()
+	// 另一条 grant 的会话作对照（同 manager、不同 grant；同服务器单会话，
+	// 对照会话用另一台服务器）。
+	otherSrv := f.server
+	otherSrv.ID = uuid.NewString()
+	other, err := f.gateway.Open(context.Background(), otherSrv, "user-cbg2", 1280, 800, 96)
+	if err != nil {
+		t.Fatalf("open other: %v", err)
+	}
+	f.rdp.mu.Lock()
+	f.rdp.rows[other.ID].GrantID = otherGrant
+	f.rdp.mu.Unlock()
+	// 孤儿行：直接落库（不 Attach），模拟重启残留。
+	orphan, err := f.rdp.Create(context.Background(), store.CreateRdpSessionParams{
+		ServerID: f.server.ID, UserID: "user-orphan", Width: 1280, Height: 800, DPI: 96,
+		StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("create orphan: %v", err)
+	}
+	f.rdp.mu.Lock()
+	f.rdp.rows[orphan.ID].GrantID = grantID
+	f.rdp.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f.gateway.CloseByGrant(ctx, grantID, "grant_revoked")
+	waitForRow(t, f.rdp, s.ID, "grant_revoked")
+	if row, err := f.rdp.Get(context.Background(), orphan.ID); err != nil ||
+		row.Status != store.SessionClosed || row.EndedReason != "grant_revoked" {
+		t.Fatalf("orphan row = %+v, %v; want closed/grant_revoked", row, err)
+	}
+	// 其它 grant 的会话不受影响。
+	if row, err := f.rdp.Get(context.Background(), other.ID); err != nil || row.Status != store.SessionActive {
+		t.Fatalf("other grant session = %+v, %v; want untouched active", row, err)
+	}
 }
 
 // TestAuthorizerRecheckEndsRevokedSession 契约 12.3 第 13 条：30 秒复检

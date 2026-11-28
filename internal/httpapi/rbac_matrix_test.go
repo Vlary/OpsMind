@@ -659,3 +659,245 @@ func TestRBACMatrixSeparationOfDuties(t *testing.T) {
 		t.Fatalf("approval decided_by after self-decision attempts = %q, want nil", *fresh.DecidedBy)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 5. 独立手写期望清单（不读 routeRules 的第二道防线）
+// ---------------------------------------------------------------------------
+
+// rbacHandwrittenExpectation 是一条独立手写的角色能力边界断言。allowed
+// 表示该角色「应当能走到 handler」（状态码非 401/403，可能是 200/400/404
+// 等业务结果）；!allowed 表示「必须被权限层拒绝」（精确 403 + FORBIDDEN）。
+type rbacHandwrittenExpectation struct {
+	role    store.Role
+	method  string
+	path    string
+	body    string
+	allowed bool
+	reason  string
+}
+
+// rbacHandwrittenExpectations 是独立手写的核心能力边界清单（契约
+// 12.2/12.3/12.4 的第二道防线）。穷举矩阵（TestRBACMatrixAllRolesAllRoutes）
+// 的期望由 rbacRoleAllowed 从 routeRules 推导——期望值取自路由表自身，
+// 等于自己考自己；本清单从契约 12.2 的角色职责出发手写，不读 routeRules、
+// 不做权限推导，覆盖四类角色最核心的「必须允许」与「必须拒绝」端点。
+// 两侧不一致时必有一处是真 bug（路由表挂错或本清单过时）。
+//
+// 能力边界（注意本清单检不出什么）：诊断 fix 挂 exec:write 的**权限归属**
+// 不由本清单锁定——四个固定角色里没有「有 exec:read、无 exec:write」的
+// 身份（operator 两者都有，approver/auditor 两者都无），fix 误挂回
+// exec:read 时 operator 仍放行、approver/auditor 仍拒绝，本测试照样全绿。
+// 权限归属由 TestRBACMatrixPermissionBindings 对实际装配守卫逐端点断言
+// （对账测试 TestRBACMatrixRuleTableMatchesRouter 也会变红，但它断言的是
+// routeRules 与装配一致，表和装配一起改错时只有归属清单能抓）。
+var rbacHandwrittenExpectations = []rbacHandwrittenExpectation{
+	// ---- operator：可对话/巡检/执行（含诊断 fix），但不能批准审批、
+	// 不能放宽门限、不能写资产、不能管用户 ----
+	{store.RoleOperator, http.MethodPost, "/api/conversations", "", true, "operator 可发起对话（chat:use）"},
+	{store.RoleOperator, http.MethodGet, "/api/servers", "", true, "operator 可读资产清单（asset:read）"},
+	{store.RoleOperator, http.MethodGet, "/api/monitor/overview", "", true, "operator 可读监控（monitor:read）"},
+	{store.RoleOperator, http.MethodPost, "/api/ops/preview-risk", "", true, "operator 可做风险预览（exec:read）"},
+	{store.RoleOperator, http.MethodGet, "/api/batch/jobs", "", true, "operator 可读批量任务（exec:read）"},
+	{store.RoleOperator, http.MethodPost, "/api/diagnosis/sessions/" + rbacProbeID + "/fix", `{"command":"systemctl restart nginx"}`, true, "operator 可发起诊断修复（审批减负批起挂 exec:write）"},
+	{store.RoleOperator, http.MethodPost, "/api/approvals/" + rbacProbeID + "/decide", `{"decision":"deny"}`, false, "operator 不能批准审批（无 approval:decide）"},
+	{store.RoleOperator, http.MethodPut, "/api/settings", `{"approval_mode":"none"}`, false, "operator 不能放宽审批门限（无 approval:policy）"},
+	{store.RoleOperator, http.MethodPost, "/api/servers", `{}`, false, "operator 不能创建资产（无 asset:write）"},
+	{store.RoleOperator, http.MethodGet, "/api/users", "", false, "operator 不能读用户管理（无 user:read）"},
+
+	// ---- approver：可读审批/批准，但不能发对话、不能执行写命令、
+	// 不能放宽门限、不能读审计 ----
+	{store.RoleApprover, http.MethodGet, "/api/approvals", "", true, "approver 可读审批列表（approval:read）"},
+	{store.RoleApprover, http.MethodGet, "/api/approvals/" + rbacProbeID + "/context", "", true, "approver 可读审批上下文（approval:read）"},
+	{store.RoleApprover, http.MethodPost, "/api/approvals/" + rbacProbeID + "/decide", `{"decision":"deny"}`, true, "approver 可决定审批（approval:decide；审批不存在是 404 业务结果）"},
+	{store.RoleApprover, http.MethodGet, "/api/servers", "", true, "approver 可读资产清单（asset:read）"},
+	{store.RoleApprover, http.MethodGet, "/api/databases", "", true, "approver 可读数据库清单（asset:read）"},
+	{store.RoleApprover, http.MethodPost, "/api/conversations", "", false, "approver 不能发对话（无 chat:use）"},
+	{store.RoleApprover, http.MethodPost, "/api/batch/jobs", `{}`, false, "approver 不能创建批量执行（无 exec:write）"},
+	{store.RoleApprover, http.MethodPost, "/api/diagnosis/sessions/" + rbacProbeID + "/fix", `{"command":"systemctl restart nginx"}`, false, "approver 不能发起诊断修复（审批减负批起挂 exec:write，approver 无此权限）"},
+	{store.RoleApprover, http.MethodPut, "/api/settings", `{"approval_mode":"none"}`, false, "approver 不能放宽审批门限（无 approval:policy）"},
+	{store.RoleApprover, http.MethodGet, "/api/audit", "", false, "approver 不能读审计（无 audit:read）"},
+
+	// ---- auditor：只能读审计与回放目录，不能发对话/执行/读审批 ----
+	{store.RoleAuditor, http.MethodGet, "/api/audit", "", true, "auditor 可读审计（audit:read）"},
+	{store.RoleAuditor, http.MethodGet, "/api/audit/verify", "", true, "auditor 可校验审计链（audit:read）"},
+	{store.RoleAuditor, http.MethodGet, "/api/term/sessions", "", true, "auditor 可读终端会话目录（terminal|audit 任一）"},
+	{store.RoleAuditor, http.MethodGet, "/api/term/recordings", "", true, "auditor 可读终端录像目录（terminal|audit 任一）"},
+	{store.RoleAuditor, http.MethodGet, "/api/rdp/sessions", "", true, "auditor 可读 RDP 会话目录（terminal|audit 任一）"},
+	{store.RoleAuditor, http.MethodGet, "/api/conversations", "", true, "auditor 可跨用户只读会话目录（audit:read）"},
+	{store.RoleAuditor, http.MethodPost, "/api/conversations", "", false, "auditor 不能发对话（无 chat:use）"},
+	{store.RoleAuditor, http.MethodGet, "/api/approvals", "", false, "auditor 不能读审批列表（无 approval:read）"},
+	{store.RoleAuditor, http.MethodGet, "/api/servers", "", false, "auditor 不能读资产清单（无 asset:read）"},
+	{store.RoleAuditor, http.MethodPost, "/api/approvals/" + rbacProbeID + "/decide", `{"decision":"deny"}`, false, "auditor 不能决定审批（无 approval:decide）"},
+
+	// ---- admin：全部允许（抽查各权限域的关键端点；无拒绝项） ----
+	{store.RoleAdmin, http.MethodPost, "/api/conversations", "", true, "admin 可发对话"},
+	{store.RoleAdmin, http.MethodPost, "/api/servers", `{}`, true, "admin 可创建资产（asset:write）"},
+	{store.RoleAdmin, http.MethodPost, "/api/approvals/" + rbacProbeID + "/decide", `{"decision":"deny"}`, true, "admin 可决定审批（approval:decide）"},
+	{store.RoleAdmin, http.MethodPut, "/api/settings", `{"approval_mode":"standard"}`, true, "admin 可改全局设置（approval:policy；standard 非放宽，直接落库）"},
+	{store.RoleAdmin, http.MethodPost, "/api/users", `{}`, true, "admin 可创建用户（user:write）"},
+	{store.RoleAdmin, http.MethodGet, "/api/audit", "", true, "admin 可读审计（audit:read）"},
+	{store.RoleAdmin, http.MethodPost, "/api/diagnosis/sessions/" + rbacProbeID + "/fix", `{"command":"systemctl restart nginx"}`, true, "admin 可发起诊断修复（审批减负批起挂 exec:write）"},
+	{store.RoleAdmin, http.MethodPost, "/api/batch/jobs", `{}`, true, "admin 可创建批量执行（exec:write）"},
+}
+
+// TestRBACMatrixHandwrittenExpectations 用真实 HTTP 请求逐条断言上面手写
+// 清单：allowed → 非 401/403；!allowed → 精确 403 FORBIDDEN 且理由可读。
+// 与穷举矩阵不同，这里的期望完全独立于 routeRules——routeRules 与角色
+// 权限集不一致时（例如角色被误赋权限）本测试独立变红。注意它检不出
+// 「读写权限挂错路由」：四个固定角色里没有「有 exec:read、无 exec:write」
+// 的身份，端点挂错同域权限时逐角色结果不变——那类错误由下面的
+// TestRBACMatrixPermissionBindings 抓。
+func TestRBACMatrixHandwrittenExpectations(t *testing.T) {
+	env := newRBACMatrixEnv(t)
+	actors := newRBACMatrixActors(t, env)
+	byRole := make(map[store.Role]rbacActor, len(actors))
+	for _, a := range actors {
+		byRole[a.role] = a
+	}
+
+	for i, e := range rbacHandwrittenExpectations {
+		actor, ok := byRole[e.role]
+		if !ok {
+			t.Fatalf("expectation #%d references role without actor: %s", i, e.role)
+		}
+		e := e
+		t.Run(fmt.Sprintf("%s/%s %s", actor.name, e.method, e.path), func(t *testing.T) {
+			rec := env.doAs(actor.cookie, e.method, e.path, e.body)
+			if e.allowed {
+				if rec.Code == http.StatusForbidden || rec.Code == http.StatusUnauthorized {
+					t.Fatalf("role=%s method=%s path=%s expected=allowed (%s) actual=%d body=%s",
+						actor.name, e.method, e.path, e.reason, rec.Code, rec.Body.String())
+				}
+				return
+			}
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("role=%s method=%s path=%s expected=403 (%s) actual=%d body=%s",
+					actor.name, e.method, e.path, e.reason, rec.Code, rec.Body.String())
+			}
+			code, msg := errorBody(t, rec)
+			if code != authz.CodeForbidden || strings.TrimSpace(msg) == "" {
+				t.Fatalf("role=%s method=%s path=%s expected readable FORBIDDEN actual code=%q msg=%q",
+					actor.name, e.method, e.path, code, msg)
+			}
+		})
+	}
+}
+
+// rbacPermissionBinding 是一条「关键端点 → 期望装配的权限」手写断言。
+// perm 是期望**实际挂在路由上的守卫权限**（appliedGuardRules 的装配结果，
+// 不是 routeRules 的声明）——期望值手写、不推导，routeRules 表写错或
+// d.guard 装配错，任意一处与本清单不符即红灯。
+type rbacPermissionBinding struct {
+	method string
+	path   string
+	perm   authz.Permission
+	reason string
+}
+
+// rbacPermissionBindings 手写钉死易混淆的读/写权限对与敏感端点的权限
+// 归属（契约 12.3 第 1 条的第三道防线）：approval:read 对 approval:decide、
+// monitor:read 对 monitor:manage、asset:read 对 asset:write、exec:read 对
+// exec:write，以及诊断修复、用户管理、门限放宽、终端/RDP 授权撤销。
+// TestRBACMatrixHandwrittenExpectations 的逐角色 HTTP 断言检不出这类错挂
+// （四个固定角色里没有「有 exec:read、无 exec:write」的身份），对账测试
+// 只断言「routeRules 与装配一致」——表和装配一起改错时只有本清单能抓。
+var rbacPermissionBindings = []rbacPermissionBinding{
+	// ---- 读/写成对域 ----
+	{http.MethodGet, "/api/servers", authz.PermAssetsRead, "资产读（asset:read）"},
+	{http.MethodPost, "/api/servers", authz.PermAssetsWrite, "资产写（asset:write，读端点不得挂写权限）"},
+	{http.MethodGet, "/api/databases", authz.PermAssetsRead, "数据库读（asset:read）"},
+	{http.MethodPost, "/api/databases", authz.PermAssetsWrite, "数据库写（asset:write）"},
+	{http.MethodGet, "/api/approvals", authz.PermApprovalRead, "审批读（approval:read）"},
+	{http.MethodPost, "/api/approvals/:id/decide", authz.PermApprovalDecide, "审批决定（approval:decide ≠ approval:read）"},
+	{http.MethodGet, "/api/monitor/overview", authz.PermMetricsRead, "监控读（monitor:read）"},
+	{http.MethodPut, "/api/monitor/collector", authz.PermAlertConfig, "采集配置（monitor:manage ≠ monitor:read）"},
+	{http.MethodPost, "/api/alert-rules", authz.PermAlertConfig, "告警规则写（monitor:manage）"},
+	{http.MethodGet, "/api/batch/jobs", authz.PermExecuteReadonly, "批量读（exec:read）"},
+	{http.MethodPost, "/api/batch/jobs", authz.PermExecuteWrite, "批量执行（exec:write ≠ exec:read）"},
+	{http.MethodPost, "/api/batch/jobs/:id/cancel", authz.PermExecuteWrite, "批量取消（exec:write）"},
+	{http.MethodGet, "/api/servers/:id/containers", authz.PermExecuteReadonly, "容器读（exec:read）"},
+	{http.MethodPost, "/api/servers/:id/containers/:cid/action", authz.PermExecuteWrite, "容器操作（exec:write——start 也改变容器状态）"},
+
+	// ---- 敏感端点逐个钉死 ----
+	{http.MethodPost, "/api/diagnosis/sessions/:id/fix", authz.PermExecuteWrite, "诊断修复实际执行写命令（审批减负批起从 exec:read 改挂 exec:write）"},
+	{http.MethodPut, "/api/settings", authz.PermPolicyRequest, "审批门限放宽（approval:policy）"},
+	{http.MethodGet, "/api/users", authz.PermUsersRead, "用户读（user:read）"},
+	{http.MethodPost, "/api/users", authz.PermUsersWrite, "用户创建（user:write）"},
+	{http.MethodDelete, "/api/term/grants/:id", authz.PermUsersWrite, "终端授权撤销（00017 起管理员治理动作，挂 user:write 而非 terminal:use）"},
+	{http.MethodDelete, "/api/rdp/grants/:id", authz.PermUsersWrite, "RDP 授权撤销（同终端路径，user:write）"},
+	{http.MethodGet, "/api/audit", authz.PermAudit, "审计读（audit:read）"},
+}
+
+// TestRBACMatrixPermissionBindings 对每个手写端点取 appliedGuardRules 里
+// **实际装配**的守卫权限，与本清单的期望逐条比对（期望不从 routeRules
+// 推导）。装配缺失（路由存在但没挂权限）同样红灯。
+func TestRBACMatrixPermissionBindings(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := NewRouter(&Deps{
+		Config: &config.Config{AllowedOrigins: []string{testOrigin}},
+		Clock:  time.Now,
+	})
+	// 路由必须真实存在：清单里的 method+path 若没注册，对账无意义。
+	registered := make(map[string]bool)
+	for _, ri := range router.Routes() {
+		if strings.HasPrefix(ri.Path, "/api/") {
+			registered[rbacRuleKey(ri.Method, ri.Path)] = true
+		}
+	}
+	applied := appliedGuardRules()
+	for _, b := range rbacPermissionBindings {
+		key := rbacRuleKey(b.method, b.path)
+		if !registered[key] {
+			t.Errorf("binding %s references an unregistered route (清单里的路由未注册，请改清单或注册路由)", key)
+			continue
+		}
+		rule, ok := applied[key]
+		if !ok {
+			t.Errorf("route %s has no applied guard (路由存在但权限中间件未装配)", key)
+			continue
+		}
+		got := rbacRulePermissions(rule)
+		if len(got) != 1 || got[0] != b.perm {
+			t.Errorf("route %s has applied permissions %v, want exactly [%s] (%s)",
+				key, got, b.perm, b.reason)
+		}
+	}
+}
+
+// TestMeExposesDegradedState GET /api/auth/me 必须携带只读降级态
+// single_admin_degraded，语义与 GET /api/settings 的同名字段一致（复用
+// singleAdminDegraded 判定）。降级时命令审批没有人能批准——标记直接
+// 放在当前用户上下文里，前端不必另读设置接口即可向发起人解释审批停滞
+// 原因（GET /api/settings 虽然登录即可读，me 携带省一次往返）。
+func TestMeExposesDegradedState(t *testing.T) {
+	env := newTestEnv(t)
+	type meResp struct {
+		SingleAdminDegraded *bool `json:"single_admin_degraded"`
+	}
+	decode := func(cookie string) meResp {
+		t.Helper()
+		rec := env.doAs(cookie, http.MethodGet, "/api/auth/me", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET me = %d body = %s", rec.Code, rec.Body.String())
+		}
+		var out meResp
+		decodeBody(t, rec, &out)
+		return out
+	}
+
+	// 默认测试环境：admin + admin-second 两个启用管理员 → 非降级。
+	normal := decode(env.cookie)
+	if normal.SingleAdminDegraded == nil || *normal.SingleAdminDegraded {
+		t.Fatalf("single_admin_degraded = %v, want false", normal.SingleAdminDegraded)
+	}
+
+	// 停用第二管理员 → 只剩 1 个可审批账号 → 降级；operator（无读设置
+	// 权限）的 me 响应同样必须携带该标记。
+	disableUserForTest(t, env, testSecondAdminUsername)
+	addTestUser(t, env, "me-degraded-op", testPassword, store.RoleOperator, true)
+	opCookie := loginAs(t, env, "me-degraded-op", testPassword)
+	degraded := decode(opCookie)
+	if degraded.SingleAdminDegraded == nil || !*degraded.SingleAdminDegraded {
+		t.Fatalf("operator single_admin_degraded = %v, want true", degraded.SingleAdminDegraded)
+	}
+}

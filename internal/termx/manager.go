@@ -75,10 +75,21 @@ var (
 	ErrNoPTYSupport  = errors.New("termx: ssh executor has no PTY support")
 	// ErrConnectFailed 表示 WS 已升级、会话行已创建，但 PTY/SSH 拨号失败。
 	// 会话已按 error 收尾（error/closed 帧已由 manager 写出并关闭连接）；
-	// 调用方不得再写帧，只需回滚创建会话时消费的终端授权
-	//（契约 12.3 第 12 条：消费后会话 Open 失败要保留 grant 可重试）。
+	// 调用方不得再写帧。00017 起授权不被消费，无需回滚（error 行不占活动
+	// 会话计数，重试不受影响）。
 	ErrConnectFailed = errors.New("termx: pty dial failed")
 )
+
+// ExistsError 是 ErrSessionExists 的携带上下文形态：ServerID 供 httpapi 在
+// 409 冲突体补占用者显示名（与「同服务器已有活动会话」预检路径同一响应
+// 形态）。errors.Is 与哨兵 ErrSessionExists 匹配。
+type ExistsError struct {
+	ServerID string
+}
+
+func (e *ExistsError) Error() string { return ErrSessionExists.Error() }
+
+func (e *ExistsError) Is(target error) bool { return target == ErrSessionExists }
 
 // pendingSession 是 Open 后、Attach 前的会话占位（归属校验用）。
 type pendingSession struct {
@@ -204,8 +215,8 @@ func (m *Manager) Open(ctx context.Context, server store.Server, userID string, 
 // OpenForAuthSession 与 Open 相同，额外记录发起本次会话的 auth session id
 // （契约 12.3 第 13 条：live session 按 auth_session_id 建键，logout 可精确
 // 关闭本次登录建立的 shell）。空 authSessionID 表示不追踪（单测/骨架）。
-// grantID 是本次会话消费的 terminal grant，持久化到会话行，WS 拨号失败时
-// 供 httpapi 回滚 consumed_at（空串=无来源授权）。
+// grantID 是本次会话依据的 terminal grant（00017：授权不消费，批准一次
+// 永久可用），持久化到会话行，撤销授权时按它关闭会话（空串=无来源授权）。
 func (m *Manager) OpenForAuthSession(ctx context.Context, server store.Server, userID, authSessionID, grantID string, cols, rows int) (store.TerminalSession, error) {
 	switch server.AuthMethod {
 	case store.AuthMethodPasswordNTLM, store.AuthMethodPasswordBasic:
@@ -235,7 +246,7 @@ func (m *Manager) OpenForAuthSession(ctx context.Context, server store.Server, u
 		return store.TerminalSession{}, fmt.Errorf("termx: count active by server: %w", err)
 	}
 	if byServer > 0 {
-		return store.TerminalSession{}, ErrSessionExists
+		return store.TerminalSession{}, &ExistsError{ServerID: server.ID}
 	}
 	total, err := m.st.TerminalSessions().CountActive(ctx)
 	if err != nil {
@@ -359,7 +370,8 @@ func (m *Manager) AttachForAuthSession(ws Conn, sessionID, userID, authSessionID
 		s.trySend(errorFrame("TERM_CONNECT_FAILED", DescribeDialError(err)))
 		m.finish(s, reasonError, pty)
 		// 会话已按 error 收尾并关闭 WS；把「拨号失败」作为哨兵返回，让
-		// httpapi 回滚创建会话时消费的 grant（不再重复写帧）。
+		// httpapi 不再重复写帧（00017 起授权不被消费，无需回滚；error 行
+		// 不占活动会话计数，重试不受影响）。
 		return ErrConnectFailed
 	}
 	s.setPTY(pty)
@@ -369,6 +381,13 @@ func (m *Manager) AttachForAuthSession(ws Conn, sessionID, userID, authSessionID
 		if recErr != nil {
 			m.log.Error("termx: recorder init failed; session continues without recording",
 				"session_id", sessionID, "error", recErr)
+			// 写入失败不中断会话（契约明文），但「本会话无录制」的事实必须
+			// 留痕（契约 12.3 第 19 条）：回放缺失时审计员要能回答是没录制
+			// 还是录制被丢弃。明细只含会话标识与失败原因，无敏感数据。
+			m.enqueueAudit(s.id, s.userID, s.serverID, "terminal.record_failed", map[string]any{
+				"session_id": sessionID,
+				"reason":     recErr.Error(),
+			})
 		} else {
 			rec.frames = m.cfg.FramesPerTick
 			s.rec.Store(rec)
@@ -718,6 +737,54 @@ func (m *Manager) CloseByUser(ctx context.Context, userID, reason string) {
 		closeCtx, cancel := context.WithTimeout(ctx, dbCloseTimeout)
 		_, _ = m.st.TerminalSessions().Close(closeCtx, store.CloseInteractiveSessionParams{
 			ID: p.id, Reason: reason, EndedAt: now,
+		})
+		cancel()
+	}
+	m.finishAll(ctx, targets, reason)
+}
+
+// CloseByGrant 结束由某条 terminal grant 建立的全部活动会话（00017：撤销
+// 授权即时生效）。以 DB 活动行为准（含重启残留孤儿行与「撤销提交前已通过
+// 授权查找、提交后才建行」的竞态行），而不是只扫进程内注册表：live 会话走
+// finish（封盘 + session.end 审计），pending 与不在内存的行直接 Close。
+func (m *Manager) CloseByGrant(ctx context.Context, grantID, reason string) {
+	if grantID == "" {
+		return
+	}
+	// Limit 用 200（store 列表分页上限）而非收敛类常用的 RevokeBatchSize
+	//（500）：postgres List 走 pageLimit，超上限的 limit 直接 ErrInvalid，
+	// 撤销会静默失效、活动会话不会被断开（00017 e2e 实测）。
+	rows, err := m.st.TerminalSessions().List(ctx, store.InteractiveSessionFilter{
+		Status: store.SessionActive, GrantID: grantID, Limit: 200,
+	})
+	if err != nil {
+		m.log.Error("termx: list sessions by grant failed", "grant_id", grantID, "error", err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	m.mu.Lock()
+	targets := make([]*liveSession, 0, len(rows))
+	inMemory := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if s, ok := m.live[row.ID]; ok {
+			targets = append(targets, s)
+			inMemory[row.ID] = struct{}{}
+		}
+	}
+	m.mu.Unlock()
+
+	// 不在内存的 active 行（pending 占位、重启残留孤儿）直接关闭；并发下
+	// 已被 finish 关闭的行返回 ErrConflict，无害。
+	now := m.clock().UTC()
+	for _, row := range rows {
+		if _, ok := inMemory[row.ID]; ok {
+			continue
+		}
+		closeCtx, cancel := context.WithTimeout(ctx, dbCloseTimeout)
+		_, _ = m.st.TerminalSessions().Close(closeCtx, store.CloseInteractiveSessionParams{
+			ID: row.ID, Reason: reason, EndedAt: now,
 		})
 		cancel()
 	}

@@ -227,14 +227,17 @@ test.describe('二期冲刺 1 打磨', () => {
     await expect(page.getByRole('heading', { name: '终端' })).toBeVisible();
     await page.getByRole('button', { name: /打开终端/ }).click();
 
-    // 修复后：409 的文案解释「上一会话正在收尾」，并明确本次授权未被
-    // 消耗、关闭现有会话后可直接重试（第 4 轮走查 medium：服务端在消费
-    // grant 之前判定 409，重试不再需要重新审批）。
+    // 00017 后文案：409（错误体不带占用者）走通用时序文案——解释上一
+    // 会话正在收尾并引导稍候重试；授权不再被消费，「本次授权未被消耗
+    // /无需重新申请」已随消费概念删除（反向断言防回归）。
     const alert = page.locator('.ant-alert-error').first();
     await expect(alert).toBeVisible({ timeout: 20_000 });
-    await expect(alert).toContainText('收尾');
-    await expect(alert).toContainText('本次授权未被消耗');
-    await expect(alert).toContainText('无需重新申请');
+    await expect(alert).toContainText('该服务器已有活动终端会话');
+    await expect(alert).toContainText('若您刚断开上一会话');
+    await expect(alert).toContainText('数秒内完成收尾');
+    await expect(alert).toContainText('请稍候重试');
+    await expect(alert).not.toContainText('本次授权未被消耗');
+    await expect(alert).not.toContainText('无需重新申请');
   });
 
   test('终端 WS 异常断开显示「连接异常断开」提示', async ({ page }) => {

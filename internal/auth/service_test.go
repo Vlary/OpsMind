@@ -106,6 +106,12 @@ func TestEnsureAdminGeneratesPassword(t *testing.T) {
 	if !VerifyPassword(st.users[adminUsername].PasswordHash, pw) {
 		t.Fatal("printed password does not match stored hash")
 	}
+	// 打印出来的初始密码必须一次通过强度策略（base64url 可能整串无数字，
+	// randomPassword 重生成保证至少含一个数字——否则用户改密时才发现
+	// 初始密码本身不合规，评审 medium 顺带修）。
+	if err := ValidateNewPassword(pw, adminUsername); err != nil {
+		t.Fatalf("generated password violates policy: %v", err)
+	}
 }
 
 func TestLoginAndAuthenticate(t *testing.T) {
@@ -283,9 +289,11 @@ func (u fakeUsers) Create(_ context.Context, p store.CreateUserParams) (store.Us
 	if _, ok := u.f.users[p.Username]; ok {
 		return store.User{}, store.ErrConflict
 	}
+	// 与 postgres.Users().Create 同口径：空角色兜底 auditor（失败关闭，
+	// 迁移 00013 的列默认），漏传角色不得静默拿到 execute:write。
 	role := p.Role
 	if role == "" {
-		role = store.RoleOperator
+		role = store.RoleAuditor
 	}
 	u.f.seq++
 	now := time.Date(2026, 10, 23, 12, 0, 0, 0, time.UTC)

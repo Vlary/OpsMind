@@ -1,4 +1,5 @@
 import {
+  BellOutlined,
   DesktopOutlined,
   KeyOutlined,
   LogoutOutlined,
@@ -35,8 +36,10 @@ import { api } from '../api/client';
 import { message } from './antdMessage';
 import ChangePasswordModal from '../features/auth/ChangePasswordModal';
 import { useMe } from '../features/auth/useMe';
+import { useApprovalNotifications } from '../features/approvals/useApprovalNotifications';
 import { filterNavItems } from '../lib/rbac';
-import { roleLabel, roleTagColor } from '../lib/rbacPermissions';
+import { hasAnyPermission, PERMS, roleLabel, roleTagColor } from '../lib/rbacPermissions';
+import { clearStoredGrantAnchors } from '../features/term/grantFlow';
 import { useUIStore } from '../stores/uiStore';
 
 function selectedKey(pathname: string): string {
@@ -148,6 +151,14 @@ export default function AppShell() {
   // 角色感知导航：未授权的入口不渲染（服务端仍是唯一授权点）。
   const visibleNav = filterNavItems(NAV_ITEMS, permissions);
 
+  // 审批减负批：有 approval:decide 的用户不在审批页时由外壳层轻量轮询
+  // 最新待审批并发浏览器通知（开关持久化在 localStorage，默认关）。审批页
+  // 内已有更高频轮询，进入 /approvals 时本查询停用避免重复请求。
+  const isApprovalsPath =
+    location.pathname === '/approvals' || location.pathname.startsWith('/approvals/');
+  const approvalNotify = useApprovalNotifications({ active: !isApprovalsPath });
+  const canDecide = hasAnyPermission(permissions, [PERMS.approvalsDecide]);
+
   const handleLogout = useCallback(async () => {
     setLoggingOut(true);
     try {
@@ -155,6 +166,9 @@ export default function AppShell() {
         params: { header: { Origin: window.location.origin } },
       });
     } finally {
+      // M4：登出即清除本标签页的授权申请锚点（sessionStorage 不随登出自清），
+      // 同一标签页换人登录后不会把上一人的申请状态当成自己的展示。
+      clearStoredGrantAnchors();
       queryClient.clear();
       setLoggingOut(false);
       navigate('/login', { replace: true });
@@ -261,7 +275,28 @@ export default function AppShell() {
                   // 角色徽标的窄屏兜底：< md 时顶栏不放 Tag（会挤爆单行），
                   // 角色仍在用户菜单首项可见。
                   { key: 'role', disabled: true, label: `角色：${roleLabel(role)}` },
-                  { type: 'divider' },
+                  // 审批减负批：待审批浏览器通知开关（仅持有审批权限的
+                  // 角色可见；开启时请求 Notification 授权，被拒/不支持
+                  // 时回到关闭并一次性提示）。L4：label 带
+                  // role=menuitemcheckbox + aria-checked（菜单点击即关闭，
+                  // 读屏与视觉都要有选中态可依）。
+                  ...(canDecide
+                    ? [
+                        {
+                          key: 'approval-notify',
+                          icon: <BellOutlined />,
+                          label: (
+                            <span
+                              role="menuitemcheckbox"
+                              aria-checked={approvalNotify.notifyEnabled}
+                            >
+                              待审批提醒：{approvalNotify.notifyEnabled ? '已开启' : '已关闭'}
+                            </span>
+                          ),
+                        },
+                        { type: 'divider' as const },
+                      ]
+                    : []),
                   { key: 'password', icon: <KeyOutlined />, label: '修改密码' },
                   { type: 'divider' },
                   { key: 'logout', icon: <LogoutOutlined />, label: '退出登录' },
@@ -272,6 +307,9 @@ export default function AppShell() {
                   }
                   if (key === 'password') {
                     setPasswordModalOpen(true);
+                  }
+                  if (key === 'approval-notify') {
+                    approvalNotify.toggleNotify();
                   }
                 },
               }}

@@ -15,7 +15,11 @@ type RdpSession struct {
 	ServerID   string `json:"server_id"`
 	ServerName string `json:"server_name"`
 	// UserID 是会话 owner（00012）；列表/WS 归属校验用，不进入 API 响应。
-	UserID         string                   `json:"-"`
+	UserID string `json:"-"`
+	// GrantID 是创建会话所依据的 terminal grant（approvals.id，00017 补写）；
+	// 撤销授权时按它关闭会话（00017），与 terminal_sessions.GrantID 同语义，
+	// 不进入 API 响应。
+	GrantID        string                   `json:"-"`
 	Width          int                      `json:"width"`
 	Height         int                      `json:"height"`
 	DPI            int                      `json:"dpi"`

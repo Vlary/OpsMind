@@ -850,6 +850,19 @@ func classifyWords(seg segment, depth int, acc *accumulator) {
 		args = append(args, w.text)
 	}
 
+	// 敏感文件读取拦截（读取面收紧）：参数中出现敏感路径（密码哈希、私钥、
+	// 云/容器凭据、shell 历史、procfs 密钥面）时，无论用 cat/head/tail/
+	// grep/rg/file 还是别的读文件命令，整条至少 needs_approval——standard
+	// 门限下 safe 免审直执，敏感内容会直接进入模型上下文与审计日志；拿
+	// 不准（变量/通配/相对路径）按失败关闭降审。放在规则表之前，同级
+	// needs_approval 时 RuleID 记为 SENSITIVE_FILE_READ（更自解释）。
+	for _, a := range args {
+		if reason := sensitiveReadReason(a); reason != "" {
+			acc.add(LevelNeedsApproval, "SENSITIVE_FILE_READ", reason)
+			break
+		}
+	}
+
 	// 下载内容直接喂给 shell（进程替换形式）。
 	if isShell(cmd) || cmd == "source" || cmd == "." {
 		for _, sub := range seg.substs {
@@ -1127,8 +1140,289 @@ func unsafeSafeReadArgs(cmd string, args []string) string {
 				return "ss -K terminates sockets"
 			}
 		}
+	case "rg":
+		// --pre/--pre-glob/--hostname-bin 会为匹配文件启动指定程序（本机
+		// ripgrep 15.2.0 实测 `--pre=touch`/`--pre=sh` 直接执行任意命令），
+		// 独立参数与 `=` 内联两种拼法都要拦（审查实测漏判 safe）。
+		for _, a := range args {
+			switch {
+			case a == "--pre", a == "--pre-glob", a == "--hostname-bin",
+				strings.HasPrefix(a, "--pre="), strings.HasPrefix(a, "--pre-glob="),
+				strings.HasPrefix(a, "--hostname-bin="):
+				return "rg " + strings.SplitN(a, "=", 2)[0] + " executes an external program"
+			}
+		}
+	case "file":
+		// -C/--compile 把 magic 解析结果编译写进当前目录文件，非只读。
+		for _, a := range args {
+			if a == "-C" || a == "--compile" ||
+				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a, 'C')) {
+				return "file --compile writes compiled magic files"
+			}
+		}
 	}
 	return ""
+}
+
+// ---------------------------------------------------------------------------
+// 敏感文件读取拦截（读取面收紧）
+//
+// standard 门限下 safe 只读命令免审直执，`cat /etc/shadow`、`cat
+// ~/.ssh/id_rsa` 之类会把密码哈希/私钥/云凭据直接打进模型上下文与审计
+// 日志（审查实测）。这里对命令参数做敏感路径匹配，命中一律降
+// needs_approval（SENSITIVE_FILE_READ），不区分读文件命令的种类。
+// ---------------------------------------------------------------------------
+
+// etcSensitiveFileNames 是 /etc 下的敏感精确文件名（密码哈希、sudo 策略、
+// 环境注入源）；/etc/passwd、/etc/hostname、/etc/os-release 不在表内放行。
+var etcSensitiveFileNames = map[string]bool{
+	"shadow": true, "shadow-": true, "gshadow": true, "gshadow-": true,
+	"sudoers": true, "environment": true,
+}
+
+// etcSensitiveDirs 是 /etc 下的整目录敏感前缀：sudoers.d 是 sudo 策略、
+// security 是 PAM 策略、default/sysconfig 是 systemd EnvironmentFile 常见
+// 位置——无法区分目录里哪个文件被注入了密钥/口令，整目录降审（失败关闭；
+// 误伤 `cat /etc/default/grub` 的代价是一次审批）。
+var etcSensitiveDirs = map[string]bool{
+	"sudoers.d": true, "security": true, "default": true, "sysconfig": true,
+}
+
+// procfsSensitiveFiles 是 procfs 密钥面文件段：进程环境块/命令行/内存与
+// 内核内存镜像会带出密钥（/proc/meminfo、/proc/cpuinfo 等只读采集文件
+// 不在表内，SAFE_FACTS/SAFE_COLLECT 模板不受影响）。
+var procfsSensitiveFiles = map[string]bool{
+	"environ": true, "cmdline": true, "mem": true, "kcore": true,
+}
+
+// sensitiveFileNames 是任意目录下按尾段精确匹配的凭据/历史文件名：数据库
+// 与 git 明文凭据、pgpass、netrc、shell 与 CLI 历史（历史里常见明文口令）。
+var sensitiveFileNames = map[string]bool{
+	".netrc": true, ".pgpass": true, ".git-credentials": true, ".gitcookies": true,
+	".bash_history": true, ".zsh_history": true, ".sh_history": true,
+	".ksh_history": true, ".history": true, "fish_history": true,
+	".mysql_history": true, ".psql_history": true, ".python_history": true,
+	".node_repl_history": true,
+}
+
+// looksLikePath 判定参数是否是路径形态：以 /、.、~、$ 开头。裸词（容器名、
+// 子命令、unit 名、PID、CIDR、22/tcp 类端口协议对）不是路径，跳过敏感
+// 匹配——否则 docker compose config 的 compose 之类普通词会被当成相对
+// 路径误拦。
+func looksLikePath(s string) bool {
+	if s == "" {
+		return false
+	}
+	// $((...)) 算术展开是数字/运算符，不是路径。
+	if strings.HasPrefix(s, "$((") && strings.HasSuffix(s, "))") {
+		return false
+	}
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, ".") ||
+		strings.HasPrefix(s, "~") || strings.HasPrefix(s, "$")
+}
+
+// sensitiveReadReason 对一个命令参数做敏感路径匹配；返回非空表示降审。
+// 匹配按归一化后的路径段进行、不锚定具体主目录（/root/.ssh/id_rsa、
+// ~/.ssh/id_rsa、$HOME/.ssh/id_rsa、/home/alice/.ssh/id_rsa 统一覆盖）。
+func sensitiveReadReason(target string) string {
+	if !looksLikePath(target) {
+		return ""
+	}
+	cleaned, uncertain := normalizeSensitiveTarget(target)
+	if uncertain {
+		// 变量/中段通配/相对路径的解析结果静态不可证：失败关闭。
+		return "operand path " + strings.TrimSpace(target) + " cannot be statically resolved; approval required"
+	}
+	if cleaned == "" {
+		return ""
+	}
+	return matchSensitivePath(cleaned)
+}
+
+// normalizeSensitiveTarget 做敏感匹配用的路径归一化：去包裹引号、剥 procfs
+// 符号链接前缀、$HOME/${HOME}/~ 归一为 /HOME 段、path.Clean 消 `..` 穿越
+// 与重复斜杠。uncertain=true 表示含未解析变量、中段通配或相对路径（拿不准）。
+func normalizeSensitiveTarget(target string) (cleaned string, uncertain bool) {
+	s := strings.TrimSpace(target)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = s[1 : len(s)-1]
+	}
+	if s == "" {
+		return "", false
+	}
+	// /proc/self/root 与 /proc/<pid>/root 是指向 / 的符号链接（cwd 同理）：
+	// 其后的 `..` 相对**链接解析后的目录**消解，必须先剥再 Clean——否则
+	// /proc/self/root/../etc/shadow 会被 Clean 成 /proc/self/etc/shadow
+	// 绕过前缀匹配。
+	for {
+		trimmed := stripProcSymlinkPrefix(s)
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	s = strings.ReplaceAll(s, "${HOME}", "/HOME")
+	s = strings.ReplaceAll(s, "$HOME", "/HOME")
+	if s == "~" {
+		s = "/HOME"
+	} else if strings.HasPrefix(s, "~") {
+		s = "/HOME" + s[1:]
+	}
+	if hasUnresolvedVar(s) {
+		return "", true
+	}
+	// 中段通配（/etc/*/shadow）展开结果无法静态枚举：拿不准（尾段通配
+	// 交 matchSensitivePath 对文件名表做 glob 测试）。
+	segs := strings.Split(s, "/")
+	for _, seg := range segs[:len(segs)-1] {
+		if strings.ContainsAny(seg, "*?[") {
+			return "", true
+		}
+	}
+	s = path.Clean(s)
+	// cwd/父目录本身（`find .`、`grep -r x ..`）：解析点取决于执行 cwd，
+	// 但目录自身不是敏感文件，放行（其下相对路径形态如 `.ssh/id_rsa`
+	// 仍走段匹配/相对路径拦截）。
+	if s == "." || s == ".." {
+		return "", false
+	}
+	// 相对路径的解析目录取决于执行 cwd，静态不可证（含 `..` 开头的穿越
+	// 形态）。
+	if !strings.HasPrefix(s, "/") {
+		return "", true
+	}
+	return s, false
+}
+
+// stripProcSymlinkPrefix 剥除一层已知 procfs 符号链接前缀；无变化原样返回。
+func stripProcSymlinkPrefix(s string) string {
+	for _, pre := range []string{"/proc/self/root", "/proc/thread-self/root",
+		"/proc/self/cwd", "/proc/thread-self/cwd"} {
+		if s == pre {
+			return "/"
+		}
+		if strings.HasPrefix(s, pre+"/") {
+			return s[len(pre):]
+		}
+	}
+	rest := strings.TrimPrefix(s, "/proc/")
+	if rest == s {
+		return s
+	}
+	pid := rest
+	if i := strings.IndexByte(rest, '/'); i >= 0 && isAllDigits(rest[:i]) {
+		pid = rest[i+1:]
+		for _, pre := range []string{"root", "cwd"} {
+			if pid == pre {
+				return "/"
+			}
+			if strings.HasPrefix(pid, pre+"/") {
+				return "/" + pid[len(pre)+1:]
+			}
+		}
+	}
+	return s
+}
+
+// matchSensitivePath 对归一后的绝对路径做敏感段匹配；命中返回降审理由。
+func matchSensitivePath(cleaned string) string {
+	segs := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+	if len(segs) == 0 || segs[0] == "" {
+		return ""
+	}
+	tail := segs[len(segs)-1]
+
+	// procfs 密钥面。
+	if segs[0] == "proc" {
+		for _, seg := range segs[1:] {
+			if procfsSensitiveFiles[seg] {
+				return "procfs file " + cleaned + " can expose credentials or process memory"
+			}
+		}
+		return ""
+	}
+
+	// /etc 系统敏感文件与目录。
+	if segs[0] == "etc" && len(segs) >= 2 {
+		if strings.ContainsAny(tail, "*?[") {
+			// /etc/sha*、/etc/* 之类：展开可能命中精确表即拦。
+			for name := range etcSensitiveFileNames {
+				if matched, err := path.Match(tail, name); err == nil && matched {
+					return "path pattern " + cleaned + " may expand to sensitive file /etc/" + name
+				}
+			}
+		} else if len(segs) == 2 && etcSensitiveFileNames[tail] {
+			return "sensitive system file " + cleaned + " (password hashes or environment source)"
+		}
+		if etcSensitiveDirs[segs[1]] {
+			return "sensitive system directory /etc/" + segs[1] + " (policy or EnvironmentFile)"
+		}
+		// /etc 其余文件（hostname/os-release/passwd 等）放行。
+		return ""
+	}
+
+	// 凭据/历史文件名表（任意目录下尾段精确）。
+	if sensitiveFileNames[tail] {
+		return "credential or history file " + cleaned
+	}
+
+	// 主目录凭据目录段（任意深度、任意主目录统一覆盖）。
+	for i := 0; i < len(segs); i++ {
+		switch segs[i] {
+		case ".ssh", ".aws", ".kube", ".docker", ".azure", ".config":
+			if reason := matchSensitiveHomeDir(segs, i); reason != "" {
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
+// matchSensitiveHomeDir 对主目录凭据目录段做针对性判定；i 是该目录段下标。
+// 放行面：.ssh 的 known_hosts*/authorized_keys*/config/*.pub（公钥与已知
+// 主机）、.aws 的 config、.kube/.docker 的非 config 类文件——其余拦。
+func matchSensitiveHomeDir(segs []string, i int) string {
+	dir := segs[i]
+	head := strings.Join(segs[:i+1], "/")
+	// 目录本身或目录内深层路径（.ssh/a/b）：拿不准拦（.azure 整目录敏感、
+	// .ssh 下几乎全是密钥场景；.config 单独处理只认 gcloud）。
+	if i == len(segs)-1 {
+		if dir == ".config" {
+			return "" // .config 本身是大量正常应用配置的宿主目录
+		}
+		return "credential directory " + head + " (keys or cloud credentials)"
+	}
+	child := segs[i+1]
+	childTail := i+1 == len(segs)-1
+	switch dir {
+	case ".ssh":
+		if childTail && (strings.HasPrefix(child, "known_hosts") ||
+			strings.HasPrefix(child, "authorized_keys") ||
+			child == "config" || strings.HasSuffix(child, ".pub")) {
+			return ""
+		}
+	case ".aws":
+		if childTail && child == "config" {
+			return ""
+		}
+		if !childTail {
+			return "" // .aws/cli/cache 等非凭据子树放行
+		}
+	case ".kube", ".docker":
+		// 只拦尾段 config 类文件（kubeconfig 含集群证书私钥、docker
+		// config.json 含 registry 认证）；cache/contexts 等子树放行。
+		if childTail && (child == "config" || child == "config.json" || child == ".dockercfg") {
+			break
+		}
+		return ""
+	case ".azure":
+		// accessTokens.json/azureProfile.json 等整目录敏感。
+	case ".config":
+		if child != "gcloud" {
+			return "" // .config 下只认 gcloud（credentials.db/legacy_credentials）
+		}
+	}
+	return "credential path " + head + "/" + child + " may contain private keys or cloud credentials"
 }
 
 var shellCommands = map[string]bool{
@@ -1151,7 +1445,7 @@ func normalizeUnit(s string) string {
 func classifyCommand(cmd string, args []string, seg segment, depth int, acc *accumulator) {
 	switch {
 	case safeReadCommands[cmd]:
-		if hasSubstitution(seg) || hasFileRedirect(seg) {
+		if hasSubstitution(seg) || hasFileRedirect(seg) || hasInputRedirect(seg) {
 			acc.add(LevelNeedsApproval, "DEFAULT_ASK", "read-only command with redirection or substitution")
 			return
 		}
@@ -1172,6 +1466,19 @@ func classifyCommand(cmd string, args []string, seg segment, depth int, acc *acc
 				acc.add(LevelForbidden, "LOG_TAMPER", "journalctl destroys audit/log history")
 				return
 			}
+			// 写态/密钥选项：刷盘入档、同步、重建目录、放弃 var、生成 FSS
+			// 校验密钥（写 /var/log/journal/）——都改变 journal 状态或在
+			// 磁盘落新文件，只读查询白名单不放行（standard 门限下 safe 免审，
+			// 审查实测漏判降审）。
+			switch a {
+			case "--flush", "--sync", "--update-catalog", "--relinquish-var", "--setup-keys":
+				acc.add(LevelNeedsApproval, "DEFAULT_ASK", "journalctl option mutates journal state or writes key files")
+				return
+			}
+		}
+		if hasInputRedirect(seg) {
+			acc.add(LevelNeedsApproval, "DEFAULT_ASK", "read-only command with redirection or substitution")
+			return
 		}
 		acc.add(LevelSafe, "SAFE_SYSTEM_STATUS", "journalctl read-only query")
 		return
@@ -1424,6 +1731,10 @@ func classifyCommand(cmd string, args []string, seg segment, depth int, acc *acc
 		return
 
 	case cmd == "ip":
+		if hasInputRedirect(seg) {
+			acc.add(LevelNeedsApproval, "DEFAULT_ASK", "read-only command with redirection or substitution")
+			return
+		}
 		classifyIP(args, acc)
 		return
 
@@ -1504,6 +1815,19 @@ func ContainerDetectFactsCommand() string { return containerDetectFactsCommand }
 func isFactsTemplate(normalized string) bool { return factsTemplates[normalized] }
 
 func classifySystemctl(args []string, acc *accumulator) {
+	// 横向选项先行：-H/--host 在远端主机执行、-M/--machine 在其他容器内
+	// 执行、--root 操作别的文件系统根——越过本机资产与审计面（`systemctl
+	// --host=root@10.0.0.9 status` 审查实测漏判 safe），只读查询也不放行。
+	for _, a := range args {
+		switch {
+		case strings.HasPrefix(a, "-H"), // 含 -Hroot@host 拼接形态
+			a == "--host" || strings.HasPrefix(a, "--host="),
+			a == "-M" || a == "--machine" || strings.HasPrefix(a, "--machine="),
+			strings.HasPrefix(a, "--root"):
+			acc.add(LevelNeedsApproval, "DEFAULT_ASK", "systemctl targets another host/machine/root")
+			return
+		}
+	}
 	sub := ""
 	operands := make([]string, 0, len(args))
 	for _, a := range args {
@@ -1811,7 +2135,11 @@ func classifyIP(args []string, acc *accumulator) {
 	case "addr", "address", "route", "link", "neigh", "n":
 		for _, a := range args[1:] {
 			switch a {
-			case "add", "del", "delete", "set", "change", "replace", "flush", "append":
+			case "add", "del", "delete", "set", "change", "replace", "flush", "append",
+				// save 把路由表 dump 进文件、restore 从 stdin/文件恢复路由
+				//（审查实测 `ip route restore < /tmp/routes.bin` 漏判 safe）——
+				// 都是写态，与 add/del 同列。
+				"save", "restore":
 				acc.add(LevelNeedsApproval, "NETWORK_CHANGE", "network configuration change")
 				return
 			}
@@ -1905,6 +2233,9 @@ func classifyContainer(cmd string, args []string, depth int, acc *accumulator) {
 	idx := containerSubIndex(args)
 	if hasContainerRemoteOption(args, idx) {
 		acc.add(LevelNeedsApproval, "CONTAINER_REMOTE", "global option targets a remote daemon or named context")
+	}
+	if hasContainerWriteOption(args, idx) {
+		acc.add(LevelNeedsApproval, "DEFAULT_ASK", "global option points at an alternate config/store; cannot prove read-only")
 	}
 	if idx < 0 {
 		// 只有全局选项没有子命令：无法证明安全。
@@ -2022,6 +2353,15 @@ var containerRemoteOptions = map[string]bool{
 	"--remote": true, "--url": true,
 }
 
+// containerWriteOptions 是非远程但改写客户端/存储状态的全局选项：
+// --config 指向任意客户端配置目录（可加载插件与凭据存储、改写 daemon
+// 端点，审查实测 `docker --config /tmp/evil compose ps` 曾漏判 safe）；
+// podman 的 --root/--runroot/--storage-driver 改写存储位置与驱动。
+// 出现在子命令前整条降审，不得按子命令判 safe（失败关闭）。
+var containerWriteOptions = map[string]bool{
+	"--config": true, "--root": true, "--runroot": true, "--storage-driver": true,
+}
+
 // containerGlobalTakesValue 是子命令前出现且带独立值的常见全局选项——
 // 其值不是子命令，扫描时跳过。键为小写：Linux 分册原文可为 -H、
 // Windows 分册 args 已小写化，匹配统一 strings.ToLower。
@@ -2083,6 +2423,33 @@ func hasContainerRemoteOption(args []string, subIdx int) bool {
 		}
 		// 带独立值的远程选项：其值同样跳过。
 		if containerGlobalTakesValue[strings.ToLower(a)] {
+			i++
+		}
+	}
+	return false
+}
+
+// hasContainerWriteOption 检查 args[:idx]（子命令前）是否出现写态全局
+// 选项（containerWriteOptions）；独立取值与 `=` 内联两种拼法都拦。
+func hasContainerWriteOption(args []string, subIdx int) bool {
+	if subIdx < 0 {
+		subIdx = len(args)
+	}
+	for i := 0; i < subIdx && i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		name, _, hasInline := strings.Cut(strings.ToLower(a), "=")
+		if containerWriteOptions[name] {
+			return true
+		}
+		// 独立取值拼法（`docker --config /tmp/evil compose ps`）：选项本身
+		// 无 `=` 时跳过其值。
+		if !hasInline && containerGlobalTakesValue[name] {
 			i++
 		}
 	}
@@ -2409,6 +2776,27 @@ func hasFileRedirect(seg segment) bool {
 		}
 		t := cleanTarget(r.target)
 		if t == "/dev/null" || strings.HasSuffix(r.op, "&") && isAllDigits(t) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// hasInputRedirect 报告段是否含文件/fd 来源的输入重定向（`<`、`<>`、`<&`，
+// 含 `0<` 这类带 fd 前缀的形态）。输入重定向改变命令读取的数据来源，静态
+// 分类无法证明其内容无害（审查实测 `ip route restore < /tmp/routes.bin`
+// 之类从文件恢复状态的形态曾经 safe），safe 命令一律降审（失败关闭）。
+// 两类豁免：`<<`/`<<<`（heredoc/herestring）内容内联在命令里、无文件副作用
+// （fuzz 评审回归：`cat <<< "hello"` 锁定 safe）；`<&n`/`<&-` 是 fd 复制/
+// 关闭，来源是已打开的 fd 而非文件（fuzz 评审回归：`cat <&0` 锁定 safe）。
+func hasInputRedirect(seg segment) bool {
+	for _, r := range seg.redirs {
+		if !strings.Contains(r.op, "<") || strings.HasPrefix(r.op, "<<") {
+			continue
+		}
+		t := strings.TrimSpace(r.target)
+		if strings.HasSuffix(r.op, "&") && (t == "-" || isAllDigits(t)) {
 			continue
 		}
 		return true

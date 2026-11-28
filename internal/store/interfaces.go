@@ -157,6 +157,59 @@ func BatchRevokeOf(st Store) BatchRevokeStore {
 	return b
 }
 
+// RevokeGrantParams 是管理员撤销一条终端/RDP 授权的参数（00017：授权批准
+// 后永久有效，撤销是显式动作）。
+type RevokeGrantParams struct {
+	ApprovalID string
+	// GrantKind 是端点类型（term|rdp）：撤销必须与授权的 grant_kind 匹配，
+	// 不匹配按「不存在」处理（跨类型撤销不得写审计，00017 走查实测）。
+	GrantKind string
+	// RevokedBy 是执行撤销的管理员用户 id，落 approvals.revoked_by。
+	RevokedBy string
+	Now       time.Time
+}
+
+// GrantAdminStore 是审批仓储的可选扩展：管理员治理授权（00017）。与
+// GrantStore（个人凭据操作，terminal:use）分开——撤销与全量列表是
+// user:write 的权限面。调用方用接口断言探测；未实现时按 503 失败关闭。
+type GrantAdminStore interface {
+	// RevokeGrant 撤销一条 source=terminal 且 grant_kind 匹配的 approved
+	// 授权：写 revoked_at/revoked_by，status 保持 approved（审批事实不变）。
+	// 行不存在、未批准、已撤销或类型不匹配返回 ErrGrantUnavailable
+	// （httpapi 映射 404，不写审计）。
+	RevokeGrant(ctx context.Context, p RevokeGrantParams) (Approval, error)
+	// ListAllGrants 返回全部用户的有效授权（管理员视图）；p.UserID 为空时
+	// 不按发起人过滤（p.RequestedBy 非空时按发起人过滤），返回分页结构
+	// （满足条件的总数 + next_cursor 游标）。
+	ListAllGrants(ctx context.Context, p ListAvailableGrantsParams) (GrantListPage, error)
+}
+
+// GrantAdminStoreOf 返回审批仓储的管理员治理能力；未实现返回 nil。
+func GrantAdminStoreOf(st Store) GrantAdminStore {
+	if st == nil || st.Approvals() == nil {
+		return nil
+	}
+	g, _ := st.Approvals().(GrantAdminStore)
+	return g
+}
+
+// RdpSessionGrantStore 是 RDP 会话仓储的可选扩展（00017）：把会话所依据的
+// terminal grant id 补写到 rdp_sessions.grant_id。rdpx.Open 不感知 grant，
+// 由 httpapi 在 Open 成功后补写；term 路径由 OpenForAuthSession 直接落列。
+// 补写失败只记日志（审计缺口），不回滚已建立的会话。
+type RdpSessionGrantStore interface {
+	SetGrantID(ctx context.Context, sessionID, grantID string) error
+}
+
+// RdpSessionGrantStoreOf 返回 RDP 会话仓储的 grant 补写能力；未实现返回 nil。
+func RdpSessionGrantStoreOf(st Store) RdpSessionGrantStore {
+	if st == nil || st.RdpSessions() == nil {
+		return nil
+	}
+	g, _ := st.RdpSessions().(RdpSessionGrantStore)
+	return g
+}
+
 // ErrLastAdmin 表示操作会使系统失去最后一个启用的管理员（契约 12.3 第 14 条）。
 //
 // 应用层在同一事务内先 pg_advisory_xact_lock(hashtext('rbac.admin_guard'))
@@ -280,6 +333,11 @@ type ConversationStore interface {
 	// 5.19.1）。排序 last_message_at DESC, id DESC；多查一条判定 hasMore；
 	// 游标语义与 ListPage 完全一致。计数经 LATERAL 子查询一次取回（禁止 N+1）。
 	ListReplayCatalog(ctx context.Context, p ListReplayCatalogParams) ([]ReplayCatalogItem, bool, error)
+	// CountCascade 统计删除会话将级联清理的消息/工具调用/审批行数
+	// （conversation.delete 审计明细用）：单条 SQL 聚合计数，不拉取行内容
+	// ——调用方此前按页翻读全部消息与工具调用（最坏约 400 次往返）仅为
+	// 数数。失败返回错误，计数不可用（调用方如实标注，不阻止删除）。
+	CountCascade(ctx context.Context, id string) (msgs, calls, approvals int64, err error)
 }
 
 // MessageStore 是消息仓储。
@@ -310,6 +368,29 @@ type ApprovalStore interface {
 	// RETURNING *；0 行时不存在返回 ErrNotFound、非 pending 返回 ErrConflict。
 	Decide(ctx context.Context, p DecideApprovalParams) (Approval, error)
 	Expire(ctx context.Context, now time.Time) (int64, error)
+}
+
+// ApprovalExpiryScanStore 是「按 expires_at 精确取到期 pending 审批」的
+// 可选扩展（走查 medium）：过期扫描的逐条审计明细此前取「最新一页 pending
+// 再筛到期」——pending 积压超过一页时，已到期的老行不在这一页里，逐条
+// 过期审计永久丢失（只剩聚合 count）。专用扫描查询直接匹配到期条件，
+// 调用方翻页取完全部到期行。
+type ApprovalExpiryScanStore interface {
+	// ListExpiredPending 按 expires_at ASC、id ASC 返回一页到期 pending
+	// 行（expires_at <= now）。cursor 是上一页返回的 next（空串=第一页），
+	// 非空时从该游标之后继续；next 为空串表示没有剩余页。limit 为单页
+	// 上限（有界读取，防 OOM 铁律）。
+	ListExpiredPending(ctx context.Context, now time.Time, cursor string, limit int) (items []Approval, next string, err error)
+}
+
+// ExpiryScanStoreOf 返回审批仓储的到期扫描能力；未实现返回 nil（调用方
+// 回落旧的一页快照，保证骨架存储可用）。
+func ExpiryScanStoreOf(st Store) ApprovalExpiryScanStore {
+	if st == nil || st.Approvals() == nil {
+		return nil
+	}
+	e, _ := st.Approvals().(ApprovalExpiryScanStore)
+	return e
 }
 
 // AuditStore 是只追加审计仓储。

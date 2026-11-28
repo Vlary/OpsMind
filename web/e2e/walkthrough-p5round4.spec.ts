@@ -332,8 +332,10 @@ test('batch：创建 → 拒绝 → 重试预填 → 再创建 → 取消', asyn
   await expect(page.getByRole('heading', { name: '批量', exact: true })).toBeVisible();
 
   const commandBox = page.getByPlaceholder('df -h /');
-  await commandBox.fill('uptime');
-  await expect(page.getByText('安全').first()).toBeVisible({ timeout: 15_000 });
+  // 拒绝→重试→再创建走的是审批流：用 needs_approval 命令（审批减负批起
+  // 只读命令在 auto_exec=false 的服务器上会直接执行，不再进审批）。
+  await commandBox.fill('systemctl restart nginx');
+  await expect(page.getByText('需审批').first()).toBeVisible({ timeout: 15_000 });
   await pickServer(page, 'e2e-fake-host');
   await page.getByRole('button', { name: '创建并分派' }).click();
 
@@ -352,8 +354,8 @@ test('batch：创建 → 拒绝 → 重试预填 → 再创建 → 取消', asyn
   await expect(retryButton).toBeVisible();
   await retryButton.click();
 
-  // 预填断言：命令回填 uptime，目标回填 e2e-fake-host。
-  await expect(commandBox).toHaveValue('uptime', { timeout: 10_000 });
+  // 预填断言：命令回填 systemctl restart nginx，目标回填 e2e-fake-host。
+  await expect(commandBox).toHaveValue('systemctl restart nginx', { timeout: 10_000 });
   await expect(page.getByTitle('e2e-fake-host')).toBeVisible();
 
   // 再创建（同一台）：回到待审批，随后取消任务清理。

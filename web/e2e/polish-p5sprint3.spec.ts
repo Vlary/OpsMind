@@ -25,7 +25,9 @@ import {
 
 const API_HEADERS = { Origin: 'http://localhost:4173' };
 // 诊断场景（e2e/fixtures/fake-llm.mjs DIAGNOSIS_REPORT_JSON）的建议命令。
-const DIAGNOSIS_SUGGESTION = 'systemctl status sshd';
+// 审批减负批：用 needs_approval 级（SERVICE_CHANGE）——只读命令在
+// standard 门限下已改为直接执行、不产生审批，本用例的审批链路断言会失败。
+const DIAGNOSIS_SUGGESTION = 'systemctl restart sshd';
 
 test.use({ storageState: AUTH_STATE_FILE });
 
@@ -83,9 +85,10 @@ test('__scenario_diagnosis__：首点批准链路——fix 直返审批、decide
   await expect(pendingAlert.getByText(DIAGNOSIS_SUGGESTION)).toBeVisible();
 
   // 断言 B（六期契约 2.11 约定 2 ⑤）：fix 200 返回 DiagnosisFixResult
-  // wrapper——{approval, execution} 按统一门限分流。standard 档 + 种子
-  // 服务器 auto_exec_enabled=false → safe 命令也走审批：approval 非 null、
-  // execution 为 null（五期「fix 直返 Approval」已被六期 wrapper 取代）。
+  // wrapper——{approval, execution} 按统一门限分流。standard 档下建议命令
+  // 为 needs_approval 级（SERVICE_CHANGE），无论服务器 auto_exec 都走审批：
+  // approval 非 null、execution 为 null（五期「fix 直返 Approval」已被六期
+  // wrapper 取代）。
   await expect.poll(() => fixBodies.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
   const fixBody = fixBodies[0] as {
     approval?: { id?: string; command?: string } | null;

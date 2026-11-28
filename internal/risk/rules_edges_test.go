@@ -300,7 +300,9 @@ func TestClassifyEdgeCommandTable(t *testing.T) {
 		{"rm double dash target", "rm -- -rf /tmp/x", LevelNeedsApproval, "RM_ANY"},
 		{"rm unknown long opt skipped", "rm --one-file-system /tmp/x", LevelNeedsApproval, "DEFAULT_ASK"},
 		{"rm unresolved recursive", "rm -rf $DATA", LevelForbidden, "RM_PROTECTED"},
-		{"rm unresolved plain", "rm $DATA", LevelNeedsApproval, "DEFAULT_ASK"},
+		// 安全加固：未解析变量 $DATA 的目标静态不可证（可能展开为敏感路径），
+		// RuleID 由 DEFAULT_ASK 变 SENSITIVE_FILE_READ（级别不变）。
+		{"rm unresolved plain", "rm $DATA", LevelNeedsApproval, "SENSITIVE_FILE_READ"},
 		{"rm log file", "rm -f /var/log/app.log", LevelForbidden, "RM_PROTECTED"},
 		{"rm protected subdir", "rm -rf /etc", LevelForbidden, "RM_PROTECTED"},
 		{"rm history base name", "rm -f ~/x/.bash_history", LevelForbidden, "HISTORY_CLEAR"},

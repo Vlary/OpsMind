@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -293,13 +294,19 @@ func (d *Deps) handleDeleteConversation(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
-	if _, ok := d.ownedConversation(c, id); !ok {
+	conv, ok := d.ownedConversation(c, id)
+	if !ok {
 		return
 	}
 	if d.Streams != nil && d.Streams.Active(id) {
 		writeError(c, apierr.StreamActive, "conversation already has an active stream")
 		return
 	}
+	// 级联明细在删除前统计（删除后无行可查）：conversation.delete 必须能
+	// 回答「删掉了多少东西」——只有 id 无明细的删除审计无法追责（审计
+	// 只加不改，事后补不了）。统计失败/截断不禁止删除（是否限制删除属
+	// 产品决定），明细如实标注 counts_truncated。
+	detail := d.conversationDeleteDetail(c.Request.Context(), id, conv.Title)
 	if err := d.Store.Conversations().Delete(c.Request.Context(), id); err != nil {
 		d.handleStoreError(c, err, apierr.NotFound)
 		return
@@ -311,8 +318,50 @@ func (d *Deps) handleDeleteConversation(c *gin.Context) {
 		Action:       "conversation.delete",
 		ResourceType: "conversation",
 		ResourceID:   id,
+		Detail:       detail,
 	})
 	c.Status(http.StatusNoContent)
+}
+
+// conversationDeleteDetail 装配删除审计明细：会话 id、标题（截断）与
+// 被级联删除的消息/工具调用/审批计数。
+func (d *Deps) conversationDeleteDetail(ctx context.Context, convID, title string) map[string]any {
+	msgs, calls, aps, truncated := d.countConversationCascade(ctx, convID)
+	detail := map[string]any{
+		"conversation_id": convID,
+		"title":           auditTruncateTitle(title),
+		"messages":        msgs,
+		"tool_calls":      calls,
+		"approvals":       aps,
+	}
+	if truncated {
+		detail["counts_truncated"] = true
+	}
+	return detail
+}
+
+// auditTruncateTitle 截断会话标题供审计明细（审计行体积有界；标题本身
+// 上限 200 rune，这里收紧到 100，超长补 "…"）。
+func auditTruncateTitle(title string) string {
+	const maxRunes = 100
+	runes := []rune(title)
+	if len(runes) <= maxRunes {
+		return title
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+// countConversationCascade 统计会话删除将级联清理的三类行数：存储层单条
+// SQL 聚合计数（ConversationStore.CountCascade，标量子查询计数与
+// ListReplayCatalog 的 LATERAL 同一思路），不再按页拉取消息与工具调用
+// 内容。统计失败不阻止删除——返回零值计数并 truncated=true，审计如实
+// 标注计数不可用；成功时计数精确，counts_truncated 不出现。
+func (d *Deps) countConversationCascade(ctx context.Context, convID string) (msgs, calls, aps int, truncated bool) {
+	m64, c64, a64, err := d.Store.Conversations().CountCascade(ctx, convID)
+	if err != nil {
+		return 0, 0, 0, true
+	}
+	return int(m64), int(c64), int(a64), false
 }
 
 func (d *Deps) handleListMessages(c *gin.Context) {

@@ -91,6 +91,17 @@ var (
 	ErrNotActive        = errors.New("rdpx: session is not active")
 )
 
+// ExistsError 是 ErrSessionExists 的携带上下文形态：ServerID 供 httpapi 在
+// 409 冲突体补占用者显示名（与终端路径 termx.ExistsError 同一响应形态）。
+// errors.Is 与哨兵 ErrSessionExists 匹配。
+type ExistsError struct {
+	ServerID string
+}
+
+func (e *ExistsError) Error() string { return ErrSessionExists.Error() }
+
+func (e *ExistsError) Is(target error) bool { return target == ErrSessionExists }
+
 // 会话结束原因（契约 4.14 ended_reason 枚举，同 terminal_sessions）。
 const (
 	reasonClientClosed   = "client_closed"
@@ -249,7 +260,7 @@ func (g *Gateway) OpenForAuthSession(ctx context.Context, server store.Server, u
 		return store.RdpSession{}, fmt.Errorf("rdpx: count active by server: %w", err)
 	}
 	if byServer > 0 {
-		return store.RdpSession{}, ErrSessionExists
+		return store.RdpSession{}, &ExistsError{ServerID: server.ID}
 	}
 	total, err := g.st.RdpSessions().CountActive(ctx)
 	if err != nil {
@@ -868,6 +879,55 @@ func (g *Gateway) CloseByUser(ctx context.Context, userID, reason string) {
 		cancel()
 	}
 
+	g.finishAll(ctx, targets, reason)
+}
+
+// CloseByGrant 结束由某条 terminal grant 建立的全部活动 RDP 会话（00017：
+// 撤销授权即时生效）。rdpx.Open 不感知 grant（grant 由 httpapi 在 Open 后
+// 补写到 rdp_sessions.grant_id），因此以 DB 活动行为准（含重启残留孤儿行
+// 与「撤销提交后才建行」的竞态行）：内存中能完整收尾的走 finish（guacd/
+// WS 断开 + 行关闭 + 审计），pending 与不在内存的行直接 Close。
+func (g *Gateway) CloseByGrant(ctx context.Context, grantID, reason string) {
+	if grantID == "" {
+		return
+	}
+	// Limit 用 200（store 列表分页上限）而非收敛类常用的 RevokeBatchSize
+	//（500）：postgres List 走 pageLimit，超上限的 limit 直接 ErrInvalid，
+	// 撤销会静默失效、活动会话不会被断开（00017 e2e 实测）。
+	rows, err := g.st.RdpSessions().List(ctx, store.InteractiveSessionFilter{
+		Status: store.SessionActive, GrantID: grantID, Limit: 200,
+	})
+	if err != nil {
+		g.log.Error("rdpx: list sessions by grant failed", "grant_id", grantID, "error", err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	g.mu.Lock()
+	targets := make([]*rdpLiveSession, 0, len(rows))
+	inMemory := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if s, ok := g.live[row.ID]; ok {
+			targets = append(targets, s)
+			inMemory[row.ID] = struct{}{}
+		}
+	}
+	g.mu.Unlock()
+
+	// 不在内存的 active 行（pending 占位、重启残留孤儿）直接关闭；并发下
+	// 已被 finish 关闭的行返回 ErrConflict，无害。
+	now := g.clock().UTC()
+	for _, row := range rows {
+		if _, ok := inMemory[row.ID]; ok {
+			continue
+		}
+		closeCtx, cancel := context.WithTimeout(ctx, dbCloseTimeout)
+		_, _ = g.st.RdpSessions().Close(closeCtx, store.CloseInteractiveSessionParams{
+			ID: row.ID, Reason: reason, EndedAt: now,
+		})
+		cancel()
+	}
 	g.finishAll(ctx, targets, reason)
 }
 

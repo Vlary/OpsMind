@@ -207,7 +207,167 @@ func TestWinSafe(t *testing.T) {
 	})
 }
 
-// TestWinFactsTemplateTamper 验证模板被改动后不再走 WIN_SAFE_FACTS。
+// TestWinSafeReadArgsSafe 覆盖参数级校验放行的正常只读用法（不误伤）：
+// /x 与 -x 前缀、大小写、冒号/等号/空格传值、位置参数都在白内时仍 safe。
+func TestWinSafeReadArgsSafe(t *testing.T) {
+	runWinCases(t, []winCase{
+		{"ipconfig", LevelSafe, "WIN_SAFE_READ"},
+		{"ipconfig /all", LevelSafe, "WIN_SAFE_READ"},
+		{"IPCONFIG /ALL", LevelSafe, "WIN_SAFE_READ"}, // 大小写
+		{"ipconfig -all", LevelSafe, "WIN_SAFE_READ"}, // - 前缀
+		{"ipconfig /displaydns", LevelSafe, "WIN_SAFE_READ"},
+		{"ipconfig /showclassid Ethernet", LevelSafe, "WIN_SAFE_READ"}, // 适配器名
+
+		{"ping 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"ping -n 4 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"ping /n 4 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"ping -n:4 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},          // 冒号传值
+		{"ping -n=4 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},          // 等号传值
+		{"ping -l 1500 -n 20 10.0.0.1", LevelSafe, "WIN_SAFE_READ"}, // 上界内
+		{"ping -w 1000 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"ping -w 60000 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},          // 超时上限端点
+		{"ping -i 128 -f -l 1200 10.0.0.1", LevelSafe, "WIN_SAFE_READ"}, // PMTU 诊断合法形态
+		{"ping -a 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+
+		{"tracert 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"tracert -d -h 30 -w 4000 10.0.0.1", LevelSafe, "WIN_SAFE_READ"}, // 上界内
+		{"tracert -r 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},               // -R 往返路径（大小写合并）
+		{"pathping 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"pathping -q 20 -p 250 -h 30 -w 4000 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},
+		{"tracert -w 60000 10.0.0.1", LevelSafe, "WIN_SAFE_READ"},  // 超时上限端点
+		{"pathping -w 60000 10.0.0.1", LevelSafe, "WIN_SAFE_READ"}, // 超时上限端点
+
+		{"systeminfo", LevelSafe, "WIN_SAFE_READ"},
+		{"systeminfo /fo csv /nh", LevelSafe, "WIN_SAFE_READ"},
+		{"tasklist", LevelSafe, "WIN_SAFE_READ"},
+		{"tasklist /v /fo csv /nh", LevelSafe, "WIN_SAFE_READ"},
+		{"tasklist /fi \"imagename eq w32time.exe\" /svc", LevelSafe, "WIN_SAFE_READ"},
+		{"whoami /all", LevelSafe, "WIN_SAFE_READ"},
+		{"whoami /priv /fo list", LevelSafe, "WIN_SAFE_READ"},
+		{"hostname", LevelSafe, "WIN_SAFE_READ"},
+		{"ver", LevelSafe, "WIN_SAFE_READ"},
+		{"vol c:", LevelSafe, "WIN_SAFE_READ"},
+		{"tree /f C:\\inetpub", LevelSafe, "WIN_SAFE_READ"},
+		{"findstr /i /s TTL C:\\logs\\*.log", LevelSafe, "WIN_SAFE_READ"},
+		{"find /i \"w32time\" C:\\x.txt", LevelSafe, "WIN_SAFE_READ"},
+		{"quser", LevelSafe, "WIN_SAFE_READ"},
+		{"qwinsta /v", LevelSafe, "WIN_SAFE_READ"},
+
+		{"Get-Process", LevelSafe, "WIN_SAFE_READ"},
+		{"Get-Service w32time", LevelSafe, "WIN_SAFE_READ"},
+		{"Get-CimInstance Win32_OperatingSystem", LevelSafe, "WIN_SAFE_READ"},
+		{"Get-CimInstance -ClassName Win32_LogicalDisk", LevelSafe, "WIN_SAFE_READ"},
+		{"ping -n 2 10.0.0.1 | findstr TTL", LevelSafe, "WIN_SAFE_READ"}, // 两段都过参数校验的只读管道
+	})
+}
+
+// TestWinSafeReadArgsDowngrade 覆盖参数级校验的降审面（WIN_SAFE_READ_ARGS）：
+// 审查员实测证据、写法变形、越界值、重复参数、缺值、源路由/源地址、远程
+// 目标与凭据、cmdlet 通用风险参数与凭据面 provider 路径。
+func TestWinSafeReadArgsDowngrade(t *testing.T) {
+	runWinCases(t, []winCase{
+		// 审查员实测证据（全部曾误判 safe）。
+		{"ipconfig /release", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /renew", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /flushdns", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /registerdns", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /release6", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /renew6", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /setclassid Ethernet 1234", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -t 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -l 65500 -n 4294967295 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -i 0 -w 0 -n 100000 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"pathping -q 100 -p 100 -w 100 -T 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+
+		// 写法变形：斜杠前缀、大小写、冒号/等号传值。
+		{"ping /t 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"PING -T 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /RELEASE", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -l:65500 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -l=65500 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+
+		// 数值越界与拿不准的值。
+		{"ping -l 1501 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -n 21 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -w 99 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},          // 高频发包
+		{"ping -i 256 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},         // TTL 越合法域
+		{"ping -n 4 -n 100000 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"}, // 重复参数任一次越界
+		{"ping -l", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},                      // 参数缺值
+		{"ping -l -n 4 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},        // 值位置是开关
+		{"ping -l 100,200 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},     // 逗号多值解析失败降审
+
+		// 源路由与源地址（tracert/pathping 同理，-T 二层标记测试）。
+		{"ping -j 10.0.0.1,10.0.0.2 10.0.0.3", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -s 10.0.0.9 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"tracert -j 10.0.0.1 10.0.0.2", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"tracert -s x 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"}, // 源地址欺骗（大小写合并）
+		{"pathping -g 10.0.0.1,10.0.0.2 10.0.0.3", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"pathping -T 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+
+		// 跳数/查询数/间隔/超时越界。
+		{"tracert -h 31 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"tracert -h 0 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"tracert -w 50 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"pathping -h 31 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"pathping -p 50 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"pathping -q 21 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+
+		// 超时无上限会让会话挂起很久（审查实测 -w 4000000000），超上限降审。
+		{"ping -w 60001 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -w 4000000000 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"tracert -w 60001 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"pathping -w 60001 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+
+		// 远程目标与凭据（横向）。
+		{"systeminfo /s 10.0.0.5", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"systeminfo /u dom\\admin /p secret", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"tasklist /s 10.0.0.5", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"quser /server:srv01", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"qwinsta /server:srv01", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"systeminfo /unknown-switch", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"}, // 未列出的开关失败关闭
+
+		// cmdlet 通用风险参数：横向、换身份、CIM 会话。
+		{"Get-CimInstance -ComputerName 10.0.0.5 -ClassName Win32_Process", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-CimInstance -ComputerName:srv01 Win32_LogicalDisk", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-CimInstance -Cn srv01 Win32_LogicalDisk", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-CimInstance -CimSession srv01 Win32_Service", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-Service -ComputerName srv01", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-Process -ComputerName srv01", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-WmiObject -ComputerName srv01 Win32_Process", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-EventLog -ComputerName srv01 System", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"Get-Service -Credential dom\\svc", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+
+		// 凭据面 provider 路径（env/variable/registry）。
+		{"Get-Content env:PASSWORD", LevelNeedsApproval, "WIN_ENV_DUMP"},
+		{"Get-Item env:USERNAME", LevelNeedsApproval, "WIN_ENV_DUMP"},
+		{"Get-ChildItem variable:", LevelNeedsApproval, "WIN_ENV_DUMP"},
+		{"Get-Item registry::hklm\\sam", LevelNeedsApproval, "WIN_ENV_DUMP"},
+		{"Get-Item HKLM:\\SECURITY", LevelNeedsApproval, "WIN_ENV_DUMP"},
+		{"Get-Content -Path env:PATH", LevelNeedsApproval, "WIN_ENV_DUMP"},
+	})
+}
+
+// TestWinSafeReadStructuralGuards 锁住只读白名单的结构性降审：拼接、管道
+// 后段非纯过滤、重定向、子表达式、反引号在只读命令中不因命令只读而放行。
+func TestWinSafeReadStructuralGuards(t *testing.T) {
+	runWinCases(t, []winCase{
+		// 拼接符分段后任一段非只读即降审。
+		{"ipconfig /all && ipconfig /release", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ipconfig /all & ipconfig /flushdns", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"whoami; ipconfig /flushdns", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		{"ping -n 2 10.0.0.1 & ping -t 10.0.0.1", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		// 管道只放行纯过滤段：写文件段与不过参数校验的段都降审。
+		{"Get-Process | Out-File C:\\x.txt", LevelNeedsApproval, "WIN_FILE_WRITE"},
+		{"ping -t 10.0.0.1 | findstr TTL", LevelNeedsApproval, "WIN_SAFE_READ_ARGS"},
+		// 重定向等价写文件。
+		{"ipconfig /all > C:\\x.txt", LevelNeedsApproval, "WIN_FILE_WRITE"},
+		{"tasklist > x.txt", LevelNeedsApproval, "WIN_FILE_WRITE"},
+		// 子表达式与反引号。
+		{"ping $((Get-Date).Year) 10.0.0.1", LevelNeedsApproval, ""},
+		{"ipconfig $(whoami)", LevelNeedsApproval, ""},
+		{"ping `n 10.0.0.1", LevelForbidden, "WIN_OBFUSCATION"},
+	})
+}
 func TestWinFactsTemplateTamper(t *testing.T) {
 	tampered := WinFactsCommand + "; Remove-Item -Recurse -Force C:\\Windows"
 	d := Classify(tampered, OSWindows)

@@ -93,6 +93,7 @@ func TestChangePasswordFailures(t *testing.T) {
 		{"empty old password", `{"old_password":"","new_password":"x"}`, http.StatusBadRequest, "VALIDATION_FAILED"},
 		{"empty new password", `{"old_password":"` + testPassword + `","new_password":""}`, http.StatusBadRequest, "VALIDATION_FAILED"},
 		{"new password over bcrypt limit", `{"old_password":"` + testPassword + `","new_password":"` + strings.Repeat("x", 73) + `"}`, http.StatusBadRequest, "VALIDATION_FAILED"},
+		{"weak new password", `{"old_password":"` + testPassword + `","new_password":"short"}`, http.StatusBadRequest, "VALIDATION_FAILED"},
 		{"malformed json", `{`, http.StatusBadRequest, "VALIDATION_FAILED"},
 		{"unknown field", `{"old_password":"` + testPassword + `","new_password":"x","extra":1}`, http.StatusBadRequest, "VALIDATION_FAILED"},
 	}
@@ -107,6 +108,15 @@ func TestChangePasswordFailures(t *testing.T) {
 				t.Fatalf("code = %s, want %s", code, tc.code)
 			}
 		})
+	}
+
+	// 强度不足的 message 必须带具体中文原因（契约 12.6）。
+	weakRec := env.do(http.MethodPost, "/api/auth/password", `{"old_password":"`+testPassword+`","new_password":"short"}`)
+	if weakRec.Code != http.StatusBadRequest {
+		t.Fatalf("weak new password status = %d body = %s", weakRec.Code, weakRec.Body.String())
+	}
+	if _, message := errorBody(t, weakRec); !strings.Contains(message, "12") {
+		t.Fatalf("message = %q, want the concrete Chinese reason", message)
 	}
 
 	// 失败后当前会话必须仍然有效（未被吊销）。

@@ -155,6 +155,24 @@ func (s conversationStore) Delete(ctx context.Context, id string) error {
 	return deleteByID(ctx, s.q, "conversations", id)
 }
 
+// CountCascade 统计删除会话将级联清理的消息/工具调用/审批行数
+// （conversation.delete 审计明细用）：单条 SQL 三个标量子查询各 count 一次
+// （与 ListReplayCatalog 的 LATERAL 计数同一思路），不读任何行内容——
+// 此前 handler 按每页 200 条翻页把消息与工具调用全部拉一遍只为数数
+// （大最坏约 400 次往返）。失败返回错误，由调用方如实标注计数不可用。
+func (s conversationStore) CountCascade(ctx context.Context, id string) (msgs, calls, approvals int64, err error) {
+	err = s.q.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*) FROM messages m WHERE m.conversation_id = $1::uuid),
+			(SELECT count(*) FROM tool_calls t WHERE t.conversation_id = $1::uuid),
+			(SELECT count(*) FROM approvals a WHERE a.conversation_id = $1::uuid)`,
+		id).Scan(&msgs, &calls, &approvals)
+	if err != nil {
+		return 0, 0, 0, mapError(err)
+	}
+	return msgs, calls, approvals, nil
+}
+
 // ensureConversation 用于分页查询前的存在性判断；不存在返回 store.ErrNotFound。
 func ensureConversation(ctx context.Context, q querier, id string) error {
 	var exists bool

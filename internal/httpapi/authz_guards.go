@@ -183,7 +183,9 @@ var routeRules = []routeRule{
 	{http.MethodGet, "/api/diagnosis/sessions", guardPermission, authz.PermExecuteReadonly, nil, ""},
 	{http.MethodPost, "/api/diagnosis/sessions", guardPermission, authz.PermExecuteReadonly, nil, ""},
 	{http.MethodGet, "/api/diagnosis/sessions/:id", guardPermission, authz.PermExecuteReadonly, nil, ""},
-	{http.MethodPost, "/api/diagnosis/sessions/:id/fix", guardPermission, authz.PermExecuteReadonly, nil, ""},
+	// 审批减负批：fix 实际执行写命令，改挂 exec:write（与
+	// diagnosis_handlers.go 的 guard 注册同步）。
+	{http.MethodPost, "/api/diagnosis/sessions/:id/fix", guardPermission, authz.PermExecuteWrite, nil, ""},
 	{http.MethodPost, "/api/diagnosis/sessions/:id/complete", guardPermission, authz.PermExecuteReadonly, nil, ""},
 	{http.MethodGet, "/api/inspection/jobs", guardPermission, authz.PermInspection, nil, ""},
 	{http.MethodPost, "/api/inspection/jobs", guardPermission, authz.PermInspection, nil, ""},
@@ -215,6 +217,8 @@ var routeRules = []routeRule{
 	// 矩阵不变——降级是权限之上的额外 fail-closed 限制。
 	{http.MethodPost, "/api/term/grants", guardPermission, authz.PermTerminal, nil, ""},
 	{http.MethodGet, "/api/term/grants", guardPermission, authz.PermTerminal, nil, ""},
+	// 00017：管理员撤销授权（授权批准后永久可用，撤销是显式治理动作）。
+	{http.MethodDelete, "/api/term/grants/:id", guardPermission, authz.PermUsersWrite, nil, ""},
 	{http.MethodPost, "/api/term/sessions", guardPermission, authz.PermTerminal, nil, ""},
 	{http.MethodGet, "/api/term/sessions", guardAnyPermission, "", []authz.Permission{authz.PermTerminal, authz.PermAudit}, ""},
 	{http.MethodGet, "/api/term/recordings", guardAnyPermission, "", []authz.Permission{authz.PermTerminal, authz.PermAudit}, ""},
@@ -222,6 +226,8 @@ var routeRules = []routeRule{
 	{http.MethodGet, "/api/term/sessions/:id/ws", guardInHandler, authz.PermTerminal, nil, "handleTermSessionWS"},
 	{http.MethodPost, "/api/rdp/grants", guardPermission, authz.PermTerminal, nil, ""},
 	{http.MethodGet, "/api/rdp/grants", guardPermission, authz.PermTerminal, nil, ""},
+	// 00017：管理员撤销授权（同终端路径）。
+	{http.MethodDelete, "/api/rdp/grants/:id", guardPermission, authz.PermUsersWrite, nil, ""},
 	{http.MethodPost, "/api/rdp/sessions", guardPermission, authz.PermTerminal, nil, ""},
 	{http.MethodGet, "/api/rdp/sessions", guardAnyPermission, "", []authz.Permission{authz.PermTerminal, authz.PermAudit}, ""},
 	{http.MethodGet, "/api/rdp/recordings", guardAnyPermission, "", []authz.Permission{authz.PermTerminal, authz.PermAudit}, ""},

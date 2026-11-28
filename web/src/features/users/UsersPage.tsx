@@ -14,6 +14,7 @@ import ApiErrorAlert from '../../components/admin/ApiErrorAlert';
 import ConfirmActionModal from '../../components/admin/ConfirmActionModal';
 import {
   ApiRequestError,
+  describeFailure,
   failureFromError,
   makeFailure,
   type ApiFailure,
@@ -26,9 +27,11 @@ import { useMe } from '../auth/useMe';
 import { hasAnyPermission, PERMS, roleLabel, roleTagColor } from '../../lib/rbacPermissions';
 import '../../styles/admin.css';
 import UserCreateModal from './UserCreateModal';
+import UserEmailModal from './UserEmailModal';
 import UserRoleModal from './UserRoleModal';
 import {
   adminGuardHint,
+  canChangeEmail,
   canChangeRole,
   canDisableUser,
   canEnableUser,
@@ -36,6 +39,9 @@ import {
   canResendInvite,
   canRevokeSessions,
   isInvitePending,
+  isSingleApproverDegraded,
+  resetDeliveryHint,
+  resetEmailMissingHint,
   userStatus,
   type GuardResult,
   type User,
@@ -48,6 +54,14 @@ type UserAction =
   | { kind: 'reset'; user: User }
   | { kind: 'resend'; user: User }
   | { kind: 'revoke'; user: User };
+
+// 操作失败的展示上下文：DELIVERY_UNAVAILABLE 的场景化文案（reset 给出
+// aiops admin reset 命令）需要 kind 与目标用户名，与 failure 一并记录。
+interface PageActionFailure {
+  failure: ApiFailure;
+  kind: UserAction['kind'];
+  username: string;
+}
 
 interface ActionButtonProps {
   label: string;
@@ -99,11 +113,12 @@ export default function UsersPage() {
 
   const [createOpen, setCreateOpen] = useState(false);
   const [roleTarget, setRoleTarget] = useState<User | null>(null);
+  const [emailTarget, setEmailTarget] = useState<User | null>(null);
   const [toggleTarget, setToggleTarget] = useState<User | null>(null);
   const [resetTarget, setResetTarget] = useState<User | null>(null);
   const [resendTarget, setResendTarget] = useState<User | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<User | null>(null);
-  const [actionFailure, setActionFailure] = useState<ApiFailure | null>(null);
+  const [actionFailure, setActionFailure] = useState<PageActionFailure | null>(null);
 
   const usersQuery = useQuery({
     queryKey: qk.users,
@@ -122,6 +137,12 @@ export default function UsersPage() {
   });
 
   const users = usersQuery.data ?? [];
+
+  // 审批降级判定（L5）：优先用 GET /api/auth/me 已带的 single_admin_degraded
+  //（后端 CountEnabledApprovers 同口径、不依赖用户列表 limit=200 是否截断），
+  // 字段缺省（存储不可用等）时回落本地推算 isSingleApproverDegraded。
+  const meDegraded = meQuery.data?.single_admin_degraded;
+  const singleApproverDegraded = meDegraded ?? isSingleApproverDegraded(users);
 
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: qk.users });
 
@@ -207,16 +228,30 @@ export default function UsersPage() {
       }
       invalidate();
     },
-    onError: (error) => {
+    onError: (error, action) => {
       // 关闭确认框，让页面顶部的错误横幅可见（并发窗口下的服务端判定，
       // 如 409 LAST_ADMIN / SELF_OPERATION / DELIVERY_UNAVAILABLE）。
       setToggleTarget(null);
       setResetTarget(null);
       setResendTarget(null);
       setRevokeTarget(null);
-      setActionFailure(failureFromError(error));
+      setActionFailure({
+        failure: failureFromError(error),
+        kind: action.kind,
+        username: action.user.username,
+      });
     },
   });
+
+  // 用户与认证操作的错误条渲染：重置密码遇 DELIVERY_UNAVAILABLE 时把
+  // 通用指引替换为带 aiops admin reset 命令的场景化文案；其余沿用
+  // describeFailure（含 VALIDATION_FAILED 透出后端具体原因）。
+  const describeActionFailure = (failure: ApiFailure): string => {
+    if (failure.code === 'DELIVERY_UNAVAILABLE' && actionFailure?.kind === 'reset') {
+      return resetDeliveryHint(actionFailure.username);
+    }
+    return describeFailure(failure);
+  };
 
   const columns: TableColumnsType<User> = [
     {
@@ -272,9 +307,10 @@ export default function UsersPage() {
     {
       title: '操作',
       key: 'actions',
-      width: 280,
+      width: 340,
       render: (_, user) => {
         const roleGuard = canChangeRole(user, currentUserId, users);
+        const emailGuard = canChangeEmail(user);
         const invitePending = isInvitePending(user);
         const toggleGuard = user.enabled
           ? canDisableUser(user, currentUserId, users)
@@ -291,7 +327,7 @@ export default function UsersPage() {
         const resetReason = !canReset
           ? '需要签发密码重置令牌的权限'
           : user.email.trim() === '' && resetGuard.allowed
-            ? '该账号未配置邮箱，无法投递重置链接'
+            ? resetEmailMissingHint(user)
             : resetGuard.reason;
 
         return (
@@ -303,6 +339,17 @@ export default function UsersPage() {
               onClick={() => {
                 setActionFailure(null);
                 setRoleTarget(user);
+              }}
+            />
+            {/* admin/approver 的邮箱冻结（契约 12.8）：入口保留但禁用，
+                Tooltip 说明原因与出路；服务端并发下仍可能 EMAIL_IMMUTABLE。 */}
+            <ActionButton
+              label="修改邮箱"
+              disabled={!canWrite || !emailGuard.allowed}
+              reason={denyReason(emailGuard, canWrite, '需要用户管理权限')}
+              onClick={() => {
+                setActionFailure(null);
+                setEmailTarget(user);
               }}
             />
             <ActionButton
@@ -373,9 +420,14 @@ export default function UsersPage() {
         title="权限护栏"
         description={
           <Space orientation="vertical" size={2}>
-            <span>{adminGuardHint(users, currentUserId)}</span>
+            {/* L5：列表加载完成前不渲染数量口径行——旧实现在 users=[]
+                （尚未返回）时本地推算恒降级，第一行会闪现「当前只有一个
+                可审批账号」的降级文案。 */}
             <span>
-              停用、改角色与重置密码会立即吊销目标账号的会话并关闭其终端/RDP；重置密码只签发一次性
+              {usersQuery.isPending ? '用户列表加载中……' : adminGuardHint(users, currentUserId)}
+            </span>
+            <span>
+              停用、改角色、修改邮箱与重置密码会立即吊销目标账号的会话并关闭其终端/RDP；重置密码只签发一次性
               令牌，管理员无法查看或设置他人密码。
             </span>
           </Space>
@@ -383,7 +435,12 @@ export default function UsersPage() {
       />
 
       {actionFailure ? (
-        <ApiErrorAlert failure={actionFailure} closable onClose={() => setActionFailure(null)} />
+        <ApiErrorAlert
+          failure={actionFailure.failure}
+          describe={describeActionFailure}
+          closable
+          onClose={() => setActionFailure(null)}
+        />
       ) : null}
 
       {usersQuery.isLoading ? (
@@ -391,19 +448,47 @@ export default function UsersPage() {
       ) : usersQuery.isError ? (
         <QueryErrorState error={usersQuery.error} onRetry={() => void usersQuery.refetch()} />
       ) : (
-        <Table<User>
-          rowKey="id"
-          size="middle"
-          columns={columns}
-          dataSource={users}
-          scroll={{ x: 980 }}
-          pagination={{ pageSize: 20, hideOnSinglePage: true, showSizeChanger: false }}
-          locale={{
-            emptyText: (
-              <EmptyState description="还没有用户；创建账号后，系统会向目标邮箱发送一次性邀请链接。" />
-            ),
-          }}
-        />
+        <>
+          {/* 审批降级（启用的管理员 + 审批者 ≤ 1）：没有人能批准任何请求，
+              必须醒目提示并给出去路。这是降级提示的唯一展示位（顶部「权限
+              护栏」不再重复同文，L5）；判定优先取 /api/auth/me 的
+              single_admin_degraded（见上方 singleApproverDegraded），列表
+              加载完成前不显示（旧实现会闪一次空列表推算出的降级警告）。 */}
+          {!usersQuery.isPending && singleApproverDegraded ? (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 16 }}
+              title="当前只有一个可审批账号，没有人能批准任何请求。"
+              description="请再创建一个管理员或审批者账号。"
+              action={
+                canWrite ? (
+                  <Button
+                    size="small"
+                    type="primary"
+                    icon={<PlusOutlined />}
+                    onClick={() => setCreateOpen(true)}
+                  >
+                    创建用户
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : null}
+          <Table<User>
+            rowKey="id"
+            size="middle"
+            columns={columns}
+            dataSource={users}
+            scroll={{ x: 1040 }}
+            pagination={{ pageSize: 20, hideOnSinglePage: true, showSizeChanger: false }}
+            locale={{
+              emptyText: (
+                <EmptyState description="还没有用户；创建账号后，系统会向目标邮箱发送一次性邀请链接。" />
+              ),
+            }}
+          />
+        </>
       )}
 
       <Flex justify="flex-end" style={{ marginTop: 12 }}>
@@ -424,6 +509,13 @@ export default function UsersPage() {
         users={users}
         currentUserId={currentUserId}
         onClose={() => setRoleTarget(null)}
+        onSaved={() => invalidate()}
+      />
+
+      <UserEmailModal
+        open={emailTarget !== null}
+        user={emailTarget}
+        onClose={() => setEmailTarget(null)}
         onSaved={() => invalidate()}
       />
 

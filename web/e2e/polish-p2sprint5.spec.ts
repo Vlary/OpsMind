@@ -180,7 +180,10 @@ test.describe('断开后会话列表录制大小占位（真链路）', () => {
     ).toBeVisible({
       timeout: 20_000,
     });
-    const row = page.locator('.ant-table-row', { hasText: 'p2s5-sshd-size' }).first();
+    const row = page
+      .getByTestId('term-session-list')
+      .locator('.ant-table-row', { hasText: 'p2s5-sshd-size' })
+      .first();
     await expect(row).toContainText('进行中');
     await expect(row).toContainText('录制中…');
 

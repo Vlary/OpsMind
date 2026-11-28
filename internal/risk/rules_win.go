@@ -11,6 +11,7 @@ package risk
 
 import (
 	"path"
+	"strconv"
 	"strings"
 )
 
@@ -752,6 +753,227 @@ var winSafeReadCommands = map[string]bool{
 	"pathping": true, "nslookup": true,
 }
 
+// ---------------------------------------------------------------------------
+// 只读白名单参数级校验（WIN_SAFE_READ_ARGS）
+//
+// standard 门限下 safe 只读命令免审直执，安全审查实测 Windows 分册缺参数级
+// 校验：ipconfig /release、ping -l 65500 -n 4294967295 这类带状态变更/泛洪
+// 参数的命令仍判 safe。这里对白名单命令做参数级收紧（同 Linux 分册
+// unsafeSafeReadArgs 的定位）：未列出的开关、缺值、解析失败的值一律降
+// needs_approval（失败关闭），只收紧不放宽。
+// ---------------------------------------------------------------------------
+
+// winReadCmdletRemoteOpts 是白名单 cmdlet 的横向/凭据/执行面通用参数：
+// 任一出现即失去「本地只读」语义（审查实测 Get-CimInstance -ComputerName
+// 可横向查询别的主机；-CimSession/-Session 同理打向远端，-Credential 换
+// 身份，-VMId/-VMName/-Container 是虚拟化与容器执行面）。
+var winReadCmdletRemoteOpts = map[string]bool{
+	"computername": true, "cn": true, "cimsession": true, "cimsessionid": true,
+	"session": true, "credential": true, "vmid": true, "vmname": true,
+	"container": true, "enableallprivileges": true,
+}
+
+// unsafeWinReadCmdletArgs 校验白名单 cmdlet 的通用风险参数（大小写不敏感，
+// 冒号/等号内联与空格传值都覆盖，参数存在即降审）；返回降审理由或空串。
+func unsafeWinReadCmdletArgs(args []string) string {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "/") {
+			continue
+		}
+		name := strings.TrimLeft(a, "-/")
+		if idx := strings.IndexAny(name, ":="); idx >= 0 {
+			name = name[:idx]
+		}
+		if winReadCmdletRemoteOpts[name] {
+			return "cmdlet argument -" + name + " targets another host, another credential or an execution surface"
+		}
+	}
+	return ""
+}
+
+// winSafeReadArgSpec 描述一个白名单外部命令允许的参数形态：switches 是无值
+// 只读开关，valueOpts 是带值开关与取值约束（返回 false 即降审），positional
+// 表示是否允许位置参数（适配器名、盘符、搜索串等）。未列出的开关一律降审
+// （失败关闭：未知开关按可改状态处理，宁多一次审批）。
+type winSafeReadArgSpec struct {
+	switches   map[string]bool
+	valueOpts  map[string]func(string) bool
+	positional bool
+}
+
+// winIntWithin 校验整数值落在 [lo, hi]（含端点）；解析失败即降审（含逗号
+// 分隔多值与非数字）。
+func winIntWithin(lo, hi int) func(string) bool {
+	return func(v string) bool {
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= lo && n <= hi
+	}
+}
+
+// winIntAtLeast 校验整数值不小于 lo；解析失败即降审。
+func winIntAtLeast(lo int) func(string) bool {
+	return func(v string) bool {
+		n, err := strconv.Atoi(v)
+		return err == nil && n >= lo
+	}
+}
+
+// winAnyValue 接受任意值（开关允许带值但值本身无约束，如 /fo 输出格式）。
+func winAnyValue(string) bool { return true }
+
+// winSafeReadArgSpecs 只收录「存在非只读形态」的白名单命令；数值上限依据：
+// ping 包长 1500（以太网 MTU）、次数 20（常规诊断远低于此）；tracert/
+// pathping 跳数 30（工具默认值）；每跳查询数 20（pathping 默认 100 即每跳
+// 百次探测）；间隔与超时下限 100ms（低于此值近似高频发包）；超时上限
+// 60000ms（ping -w 4000000000 这类极端值会让会话挂起很久）；TTL 合法域
+// 1-255。远程目标/凭据开关（/s /u /p /server:）不列白，天然降审。
+var winSafeReadArgSpecs = map[string]winSafeReadArgSpec{
+	"ipconfig": {
+		switches: map[string]bool{
+			"all": true, "displaydns": true, "showclassid": true,
+			"showclassid6": true, "?": true,
+		},
+		positional: true, // 适配器名只影响显示范围
+	},
+	"ping": {
+		switches: map[string]bool{
+			"a": true, "f": true, "r": true, "v": true, "4": true, "6": true,
+		},
+		valueOpts: map[string]func(string) bool{
+			"n": winIntWithin(1, 20),
+			"l": winIntWithin(1, 1500),
+			"w": winIntWithin(100, 60000),
+			"i": winIntWithin(1, 255),
+		},
+		positional: true, // 目标主机
+	},
+	"tracert": {
+		switches: map[string]bool{
+			"d": true, "r": true, "4": true, "6": true, // r: -R 往返路径（大小写合并）
+		},
+		valueOpts: map[string]func(string) bool{
+			"h": winIntWithin(1, 30),
+			"w": winIntWithin(100, 60000),
+		},
+		positional: true,
+	},
+	"pathping": {
+		switches: map[string]bool{
+			"n": true, "r": true, "4": true, "6": true, // r: -R RSVP 检查（大小写合并）
+		},
+		valueOpts: map[string]func(string) bool{
+			"h": winIntWithin(1, 30),
+			"p": winIntAtLeast(100),
+			"q": winIntWithin(1, 20),
+			"w": winIntWithin(100, 60000),
+		},
+		positional: true,
+	},
+	"systeminfo": {
+		switches:  map[string]bool{"nh": true, "?": true},
+		valueOpts: map[string]func(string) bool{"fo": winAnyValue},
+	},
+	"tasklist": {
+		switches: map[string]bool{"v": true, "nh": true, "svc": true, "?": true},
+		valueOpts: map[string]func(string) bool{
+			"fo": winAnyValue, "fi": winAnyValue, "m": winAnyValue,
+		},
+	},
+	"whoami": {
+		switches: map[string]bool{
+			"all": true, "user": true, "groups": true, "priv": true, "upn": true,
+			"fquser": true, "logonid": true, "nh": true, "?": true,
+		},
+		valueOpts: map[string]func(string) bool{"fo": winAnyValue},
+	},
+	"tree": {
+		switches:   map[string]bool{"f": true, "a": true, "?": true},
+		positional: true, // 路径
+	},
+	"findstr": {
+		switches: map[string]bool{
+			"b": true, "e": true, "l": true, "r": true, "s": true, "i": true,
+			"x": true, "v": true, "n": true, "m": true, "o": true, "p": true,
+			"off": true, "offline": true, "a": true, "?": true,
+		},
+		valueOpts: map[string]func(string) bool{
+			"f": winAnyValue, "g": winAnyValue, "d": winAnyValue, "c": winAnyValue,
+		},
+		positional: true, // 模式与文件列表
+	},
+	"find": {
+		switches:   map[string]bool{"v": true, "c": true, "n": true, "i": true, "off": true, "?": true},
+		positional: true,
+	},
+	"quser": {
+		switches:   map[string]bool{"?": true},
+		positional: true, // 用户名/会话；/server: 远程查询不列白
+	},
+	"qwinsta": {
+		switches:   map[string]bool{"counter": true, "v": true, "?": true},
+		positional: true,
+	},
+	"hostname": {switches: map[string]bool{"?": true}},
+	"ver":      {switches: map[string]bool{"?": true}},
+	"vol": {
+		switches:   map[string]bool{"?": true},
+		positional: true, // 盘符
+	},
+}
+
+// unsafeWinSafeReadArgs 对 Windows 只读白名单做参数级校验：命令名只读但参
+// 数能改状态、泛洪、横向或换身份时返回降审理由；空串表示通过。只收紧不
+// 放宽，拿不准一律按 needs_approval 处理。
+func unsafeWinSafeReadArgs(cmd string, args []string) string {
+	if reason := unsafeWinReadCmdletArgs(args); reason != "" {
+		return reason
+	}
+	spec, ok := winSafeReadArgSpecs[cmd]
+	if !ok {
+		return "" // 无 spec 的命令（PowerShell cmdlet、nslookup）只受通用检查约束
+	}
+	return spec.unsafeArgs(args)
+}
+
+// unsafeArgs 遍历参数词识别开关与位置参数，返回降审理由或空串。开关识别
+// 覆盖 /x 与 -x 前缀、冒号/等号内联与空格传值；重复参数逐个检查（任一次
+// 越界即降审）；带值开关缺值或下一词验证不过也降审（失败关闭）。
+func (s winSafeReadArgSpec) unsafeArgs(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "/") {
+			if !s.positional {
+				return "read-only command rejects bare operand " + a
+			}
+			continue
+		}
+		name := strings.TrimLeft(a, "-/")
+		if name == "" {
+			continue // 孤立的 - 或 /：不构成开关
+		}
+		inline := ""
+		if idx := strings.IndexAny(name, ":="); idx >= 0 {
+			inline, name = name[idx+1:], name[:idx]
+		}
+		validate, hasValue := s.valueOpts[name]
+		switch {
+		case hasValue && inline != "":
+			if !validate(inline) {
+				return "read-only command argument /" + name + " has an out-of-range or unparseable value"
+			}
+		case hasValue:
+			// 空格传值：消费下一词；缺值、值越界或解析失败都降审。
+			if i+1 >= len(args) || !validate(args[i+1]) {
+				return "read-only command argument /" + name + " is missing or out of range"
+			}
+			i++
+		case !s.switches[name]:
+			return "read-only command argument /" + name + " can change state, flood the network or touch another host"
+		}
+	}
+	return ""
+}
+
 // winCriticalServices 是停止/禁用后可能立即失联或失去审计的服务
 // （契约 WIN_CRITICAL_SERVICE_STOP）。
 var winCriticalServices = map[string]bool{
@@ -776,6 +998,18 @@ var winProtectedRoots = []string{
 var winSensitiveFiles = []string{
 	".aws/credentials", ".aws\\credentials", ".kube/config", ".kube\\config",
 	"unattend.xml", "sysprep.xml", "id_rsa", ".ssh/id_rsa",
+}
+
+// winSecretProviderPath 判断参数词是否指向凭据面 PowerShell provider 路径：
+// env:/variable: 把进程环境与 PowerShell 变量整体打出，registry 与 hive 驱
+// 动器路径能读出存储的凭据（自动登录口令、服务密码）。
+func winSecretProviderPath(a string) bool {
+	for _, p := range []string{"env:", "variable:", "registry:", "hklm:", "hkcu:", "hku:", "hkcr:"} {
+		if strings.HasPrefix(a, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // cleanWinPath 做盘符语义规范化：去引号、`\`→`/`、小写、去尾部 `/` 与 `.`。
@@ -866,20 +1100,25 @@ func winOperands(seg winSegment) []string {
 	return out
 }
 
-// winPrimaryCommand 返回段的主命令（别名展开后）。
-func winPrimaryCommand(seg winSegment) (string, bool) {
+// winPrimaryCommand 返回段的主命令（别名展开后）与小写参数列表（与
+// classifyWinWords 的拆分同形），供只读管道判定做参数级校验。
+func winPrimaryCommand(seg winSegment) (string, []string, bool) {
 	i := 0
 	for i < len(seg.words) && (isWinAssignment(seg.words[i].text) || winStructuralKeywords[strings.ToLower(seg.words[i].text)]) {
 		i++
 	}
 	if i >= len(seg.words) {
-		return "", false
+		return "", nil, false
 	}
 	name := strings.ToLower(seg.words[i].text)
 	if strings.HasPrefix(name, "$") || strings.HasPrefix(name, "{") || strings.HasPrefix(name, "(") {
-		return "", false
+		return "", nil, false
 	}
-	return expandWinAlias(trimExecutable(name)), true
+	args := make([]string, 0, len(seg.words)-i-1)
+	for _, w := range seg.words[i+1:] {
+		args = append(args, strings.ToLower(w.text))
+	}
+	return expandWinAlias(trimExecutable(name)), args, true
 }
 
 // classifyWinCommand 是主命令规则分发（cmd 已小写并展开别名；args 小写）。
@@ -1122,10 +1361,19 @@ func classifyWinCommand(cmd string, args []string, seg winSegment, depth int, pi
 		return
 
 	// --- 环境泄露 -------------------------------------------------------------------------------------
-	case cmd == "get-childitem" && len(args) > 0 && strings.HasPrefix(args[0], "env:"):
-		acc.add(LevelNeedsApproval, "WIN_ENV_DUMP", "environment variable enumeration")
-		return
-	case cmd == "get-content", cmd == "get-item":
+	case cmd == "get-childitem", cmd == "get-content", cmd == "get-item":
+		// env:/variable: provider 与 registry/hive 驱动器路径读的是凭据面
+		//（Get-Item HKLM:\SECURITY 读出哈希，Get-Content env: 打出环境），
+		// 与 get-childitem env: 同族降审。
+		for _, a := range args {
+			if winSecretProviderPath(a) {
+				acc.add(LevelNeedsApproval, "WIN_ENV_DUMP", "reads environment, variable or registry provider state")
+				return
+			}
+		}
+		if cmd == "get-childitem" {
+			break // 非凭据面路径落到只读白名单判定
+		}
 		for _, f := range winSensitiveFiles {
 			if strings.Contains(joined, f) {
 				acc.add(LevelNeedsApproval, "WIN_ENV_DUMP", "reads credential-bearing file")
@@ -1146,6 +1394,12 @@ func classifyWinCommand(cmd string, args []string, seg winSegment, depth int, pi
 
 	// --- 只读白名单 --------------------------------------------------------------------------------------
 	if winSafeReadCommands[cmd] && winSegIsClean(seg) {
+		// 参数级校验（审查实测：ipconfig /release、ping -l 65500 等带状态/
+		// 泛洪参数的命令缺校验仍判 safe）：不过校验降 WIN_SAFE_READ_ARGS。
+		if reason := unsafeWinSafeReadArgs(cmd, args); reason != "" {
+			acc.add(LevelNeedsApproval, "WIN_SAFE_READ_ARGS", reason)
+			return
+		}
 		acc.add(LevelSafe, "WIN_SAFE_READ", "read-only inspection command")
 		return
 	}
@@ -1459,13 +1713,18 @@ func classifyWinPipelines(segs []winSegment, acc *accumulator) {
 			cmds := make([]string, 0, j-i+1)
 			allSafe := true
 			for k := i; k <= j; k++ {
-				c, ok := winPrimaryCommand(segs[k])
+				c, cargs, ok := winPrimaryCommand(segs[k])
 				if !ok {
 					allSafe = false
 					continue
 				}
 				cmds = append(cmds, c)
 				if !winSafeReadCommands[c] || !winSegIsClean(segs[k]) {
+					allSafe = false
+					continue
+				}
+				// 参数级校验同 WIN_SAFE_READ：带状态参数的段不进只读管道。
+				if unsafeWinSafeReadArgs(c, cargs) != "" {
 					allSafe = false
 				}
 			}

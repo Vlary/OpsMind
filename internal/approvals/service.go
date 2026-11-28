@@ -33,10 +33,16 @@ const (
 	// actionCommandApproved 是「命令批准」动作（契约 9.7 command.approved）：
 	// chat/console 审批 decide 批准时写入；source=batch 由 batchx 在
 	// OnApprovalDecided 写（detail 才能带 batch_job_id）。
-	actionCommandApproved  = "command.approved"
-	cancelReasonStream     = "stream_cancelled"
-	cancelReasonShutdown   = "server_shutting_down"
-	defaultApprovalTTL     = 120 * time.Second
+	actionCommandApproved = "command.approved"
+	cancelReasonStream    = "stream_cancelled"
+	cancelReasonShutdown  = "server_shutting_down"
+	defaultApprovalTTL    = 120 * time.Second
+	// longApprovalTTL 是 policy/batch 审批默认有效期的下限（审批减负批）：
+	// 这两类审批没有人在盯着等待（策略放宽）或逐台产生（批量执行），120 秒
+	// 内常常没人批准即超时作废；实际取 max(服务 TTL, 本值)——部署把
+	// AIOPS_APPROVAL_TTL 调得比 30 分钟更长时，分档默认值不得反而缩短它。
+	// 终端/RDP 授权不走本常量（自带 grant 窗口）。
+	longApprovalTTL        = 30 * time.Minute
 	cancelWriteTimeout     = 5 * time.Second
 	auditEnqueueTimeout    = 2 * time.Second
 	pendingExpireBatchSize = 200
@@ -101,14 +107,16 @@ type CreateRequest struct {
 	// console/诊断 fix=HTTP 用户；batch=batch_jobs.created_by；terminal/policy
 	// =请求用户。必填。
 	RequestedBy string
-	// 00012：source=terminal 的 grant 元数据（grant_kind + grant_expires_at）。
+	// 00012：source=terminal 的 grant 元数据。00017 起 GrantExpiresAt
+	// 不再由调用方设置（新批准的授权永久可用，NULL 落库）；保留字段
+	// 仅为历史行只读展示。
 	GrantKind      *string
 	GrantExpiresAt *time.Time
 	// 00012：source=policy 的不可变变更目标（创建后不可改）。
 	PolicyFrom *string
 	PolicyTo   *string
-	// ExpiresAt 可选覆盖默认审批 TTL（terminal grant 需要 30 分钟窗口）。
-	// 零值使用服务默认 TTL。
+	// ExpiresAt 可选覆盖默认审批 TTL（terminal grant 的 pending 行需要
+	// 30 分钟窗口，00017 起与授权有效期无关）。零值使用服务默认 TTL。
 	ExpiresAt time.Time
 }
 
@@ -241,8 +249,9 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (store.Approval
 			return store.Approval{}, store.ErrInvalid
 		}
 		if source == "terminal" {
-			if req.GrantKind == nil || (*req.GrantKind != "term" && *req.GrantKind != "rdp") ||
-				req.GrantExpiresAt == nil {
+			// 00017：GrantExpiresAt 不再必填（新批准的授权永久可用，NULL
+			// 落库）；grant_kind 仍必填——授权必须绑定 term/rdp 之一。
+			if req.GrantKind == nil || (*req.GrantKind != "term" && *req.GrantKind != "rdp") {
 				return store.Approval{}, store.ErrInvalid
 			}
 			if req.ServerID == nil || *req.ServerID == "" {
@@ -269,7 +278,16 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (store.Approval
 		return store.Approval{}, store.ErrInvalid
 	}
 	now := s.clock().UTC()
-	expiresAt := now.Add(s.ttl)
+	// 审批减负批：未显式传过期时间时按来源分档默认值——policy（无人在盯
+	// 等待）与 batch（批量逐台产生）取 max(服务 TTL, 30 分钟)（部署调长
+	// AIOPS_APPROVAL_TTL 时不得被 30 分钟反缩短），其余来源保持服务默认 TTL。
+	sourceTTL := s.ttl
+	if source == "policy" || source == "batch" {
+		if longApprovalTTL > sourceTTL {
+			sourceTTL = longApprovalTTL
+		}
+	}
+	expiresAt := now.Add(sourceTTL)
 	if !req.ExpiresAt.IsZero() {
 		expiresAt = req.ExpiresAt.UTC()
 	}
@@ -938,9 +956,10 @@ func (s *Service) Cancel(ctx context.Context, approvalID, reason, requestID stri
 	return ap, nil
 }
 
-// expireCandidateLimit 是逐条过期审计的明细上限（防 OOM 铁律：写死数值）。
-// 与 pendingExpireBatchSize 一致——一次扫描至多展开 200 条明细，超出部分
-// 只体现在聚合行的 count 里。
+// expireCandidateLimit 是到期扫描的单页行数（防 OOM 铁律：写死数值）。
+// 与 pendingExpireBatchSize 一致——精确扫描（ExpiryScanStoreOf）按该值
+// 游标翻页取完全部到期行，逐条审计不再有明细上限；未实现精确扫描的
+// 存储（骨架）回落旧的一页快照，超出部分仍只体现在聚合行的 count 里。
 const expireCandidateLimit = 200
 
 // expireCandidateReason 是过期审计的 detail.reason（与 Cancel 的
@@ -1154,20 +1173,41 @@ func grantExpiredEvent(ap store.Approval, reason string) audit.Event {
 	}
 }
 
-// expiringCandidates 读取 pending 审批中已到期的行（逐条审计的明细来源）。// List 无游标（契约 3.3/4.9），因此只取一页 expireCandidateLimit 条——
-// 有界读取，超出部分由聚合行的 count + detail_truncated 表达。
+// expiringCandidates 读取 pending 审批中已到期的行（逐条审计的明细来源）。
+// 走查 medium：此前用 List(pending) 取「最新 expireCandidateLimit 条」再筛
+// 到期——List 按 requested_at DESC 排序且无游标（契约 3.3/4.9），pending
+// 积压超过一页时，已到期的老行不在这一页里，逐条过期审计永久丢失（只剩
+// 聚合 count）。存储实现精确扫描（ApprovalExpiryScanStore）时按
+// expires_at ASC 游标翻页直到没有剩余，全部到期行都进明细；未实现时
+// 回落旧的一页快照（骨架存储），超出部分由聚合行兜底表达。
 func (s *Service) expiringCandidates(ctx context.Context, now time.Time) ([]store.Approval, error) {
-	items, err := s.st.Approvals().List(ctx, "", store.ApprovalPending, expireCandidateLimit)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]store.Approval, 0, len(items))
-	for _, ap := range items {
-		if ap.Status == store.ApprovalPending && !ap.ExpiresAt.After(now) {
-			out = append(out, ap)
+	scan := store.ExpiryScanStoreOf(s.st)
+	if scan == nil {
+		items, err := s.st.Approvals().List(ctx, "", store.ApprovalPending, expireCandidateLimit)
+		if err != nil {
+			return nil, err
 		}
+		out := make([]store.Approval, 0, len(items))
+		for _, ap := range items {
+			if ap.Status == store.ApprovalPending && !ap.ExpiresAt.After(now) {
+				out = append(out, ap)
+			}
+		}
+		return out, nil
 	}
-	return out, nil
+	out := make([]store.Approval, 0, expireCandidateLimit)
+	cursor := ""
+	for {
+		items, next, err := scan.ListExpiredPending(ctx, now, cursor, expireCandidateLimit)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+		if next == "" {
+			return out, nil
+		}
+		cursor = next
+	}
 }
 
 // Get 读取审批。

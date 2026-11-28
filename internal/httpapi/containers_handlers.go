@@ -337,7 +337,7 @@ func (d *Deps) handleContainerAction(c *gin.Context) {
 	if !ok {
 		return
 	}
-	// 分级写死（契约 7.2）：start=safe；stop/restart=needs_approval
+	// 分级写死（契约 7.2）：start=safe 但非只读；stop/restart=needs_approval
 	//（CONTAINER_CHANGE，severity=high，7.3E）。console 用全局门限。
 	riskLevel := "safe"
 	if action != containerx.ActionStart {
@@ -349,11 +349,14 @@ func (d *Deps) handleContainerAction(c *gin.Context) {
 		writeAPIError(c, http.StatusInternalServerError, apierr.Internal, "internal server error")
 		return
 	}
+	// start 改变容器状态，ReadOnly 恒 false：标准档只读免审不适用于它，
+	// auto_exec 关闭时仍进审批（审批减负批修订）。
 	if approvals.NeedsApproval(approvals.PolicyInput{
 		Mode:            mode,
 		AutoExecEnabled: srv.AutoExecEnabled,
 		Level:           risk.Level(riskLevel),
 		Severity:        risk.SeverityOf("CONTAINER_CHANGE"),
+		ReadOnly:        false,
 	}) {
 		command := containerx.ActionCommand(rt, cid, action)
 		ap, err := d.Approvals.Create(c.Request.Context(), approvals.CreateRequest{
@@ -383,8 +386,9 @@ func (d *Deps) handleContainerAction(c *gin.Context) {
 		return
 	}
 
-	// 门限判定直执行（none/high+auto_exec 等）：同步执行并返回
-	// {approval:null, execution}；审计 container.action（source=console）。
+	// 门限判定直执行（none/high 档，standard+auto_exec 档的 start 等）：
+	// 同步执行并返回 {approval:null, execution}；审计 container.action
+	//（source=console）。
 	res, execErr := containerx.ContainerAction(c.Request.Context(), rt, cid, action, exec)
 	execution := map[string]any{}
 	// 契约 9.7 / 5261 行：直执行同样携带门限快照（approval_mode）——免审批/

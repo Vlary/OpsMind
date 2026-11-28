@@ -93,6 +93,23 @@ func (d *SMTPDeliverer) DeliverToken(ctx context.Context, kind store.UserTokenKi
 	if err != nil {
 		return err
 	}
+	return d.deliverMessage(ctx, email, msg)
+}
+
+// NotifyEmailChanged 向旧邮箱发一封「账号邮箱已被管理员变更」的通知：
+// 不含任何令牌或链接（旧地址可能已不受账号主人控制，正文只告知事实）。
+// 投递失败由调用方记日志、不回滚邮箱变更——与令牌投递失败整体回滚不同
+// （docs/CONTRACT.md 12.6）。
+func (d *SMTPDeliverer) NotifyEmailChanged(_ context.Context, oldEmail, username string) error {
+	if oldEmail == "" {
+		return ErrDeliveryUnavailable
+	}
+	return d.deliverMessage(context.Background(), oldEmail, buildEmailChangedMessage(d.cfg, oldEmail, username))
+}
+
+// deliverMessage 是 token 邮件与通知邮件共用的 SMTP 投递路径：按配置的
+// TLS 模式拨号、发信。消息体已由调用方组装完毕。
+func (d *SMTPDeliverer) deliverMessage(ctx context.Context, email string, msg []byte) error {
 	dialer := &net.Dialer{Timeout: d.cfg.Timeout}
 	switch d.TLSMode() {
 	case SMTPTLSImplicit:
@@ -178,21 +195,41 @@ func (d *SMTPDeliverer) send(client *smtp.Client, email string, msg []byte) erro
 	return nil
 }
 
+// OneTimeTokenLink 拼出 invite/reset 一次性链接：与邮件正文同一拼法，
+// 供主机侧 `aiops user invite` 把链接打印到终端。origin 为空时返回相对
+// 路径（提示设置 AIOPS_PUBLIC_ORIGIN 后重新签发）。
+func OneTimeTokenLink(origin string, kind store.UserTokenKind, rawToken string) string {
+	return strings.TrimRight(origin, "/") + "/invite" +
+		"?token=" + url.QueryEscape(rawToken) + "&kind=" + string(kind)
+}
+
 // buildTokenMessage 生成纯文本一次性链接邮件（RFC 5322）。
 func buildTokenMessage(cfg SMTPConfig, kind store.UserTokenKind, email, username, rawToken string, expiresAt time.Time) ([]byte, error) {
 	action := "接受邀请并设置密码"
-	path := "/invite"
 	if kind == store.UserTokenReset {
 		action = "重置密码"
 	}
-	link := strings.TrimRight(cfg.PublicOrigin, "/") + path +
-		"?token=" + url.QueryEscape(rawToken) + "&kind=" + string(kind)
+	link := OneTimeTokenLink(cfg.PublicOrigin, kind, rawToken)
 	subject := "[OpsMind] " + action
 	body := fmt.Sprintf("你好 %s，\n\n请在 %s 前%s：\n%s\n\n链接仅可使用一次；若非本人操作请忽略本邮件。\n",
 		username, expiresAt.UTC().Format(time.RFC3339), action, link)
+	return buildRFC5322Message(cfg.From, email, subject, body), nil
+}
+
+// buildEmailChangedMessage 生成「账号邮箱已被管理员变更」的通知邮件：
+// 收件人是旧地址，可能已不受账号主人控制，正文不含任何令牌或链接。
+func buildEmailChangedMessage(cfg SMTPConfig, oldEmail, username string) []byte {
+	subject := "[OpsMind] 账号邮箱已被变更"
+	body := fmt.Sprintf("你好 %s，\n\n你的 OpsMind 账号的登记邮箱已由管理员从本地址（%s）变更为其他地址。此邮件不含任何链接或令牌。\n\n若这不是你的操作，请立即联系管理员：该账号的全部登录会话已被吊销，密码重置链接此后只发往新邮箱。\n",
+		username, oldEmail)
+	return buildRFC5322Message(cfg.From, oldEmail, subject, body)
+}
+
+// buildRFC5322Message 是纯文本邮件的公共拼装（token 邮件与通知邮件共用）。
+func buildRFC5322Message(from, to, subject, body string) []byte {
 	msg := strings.Join([]string{
-		"From: " + cfg.From,
-		"To: " + email,
+		"From: " + from,
+		"To: " + to,
 		"Subject: " + mime.QEncoding.Encode("utf-8", subject),
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=UTF-8",
@@ -200,5 +237,5 @@ func buildTokenMessage(cfg SMTPConfig, kind store.UserTokenKind, email, username
 		"",
 		body,
 	}, "\r\n")
-	return []byte(msg), nil
+	return []byte(msg)
 }

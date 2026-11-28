@@ -5,12 +5,13 @@
 // REST 不直接执行——POST action 创建 source=console 审批，decide 批准时
 // 服务端同步逐字节执行固化命令。
 
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { EditOutlined } from '@ant-design/icons';
 import { Alert, Button, Modal, Space, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 
 import { api } from '../../api/client';
+import { qk } from '../../api/queryKeys';
 import type { components } from '../../api/schema';
 import {
   ApiRequestError,
@@ -30,6 +31,7 @@ import { useApprovalDecision } from '../auth/useApprovalDecision';
 import { containerActionNeedsApproval } from './containerActionPolicy';
 import {
   commandSectionLabel,
+  createDecisionNotifyGate,
   describeContainerFailure,
   describeDecisionOutcome,
   previewContainerCommand,
@@ -105,14 +107,82 @@ export default function ContainerActionModal({
   // 目标变化（打开新操作）经调用方 key 重挂载重置回 confirm 态，不在此
   // 用 effect setState（react-hooks/set-state-in-effect）。
 
+  // 审批减负批：pending 期间轮询单条审批的真实状态（GET /api/approvals/{id}，
+  // 发起人对自己创建的审批有读取例外）。此前只有本地倒计时——他人批准并由
+  // 服务端执行后发起人仍看到「已过期」，被拒绝也显示「已过期」，诱导重复
+  // 发起同一变更。3s 与 TermPage 的授权轮询同频；有界：expires_at（服务端
+  // TTL 时刻）+60s 宽限后不再续轮（此时审批必已终态）。轮询失败（含 403）
+  // 不阻塞等待态：保留本地倒计时并给出 warning 提示，最终状态以服务端为准。
+  // H1：轮询键用统一管理的单条审批键 qk.approval(id)——旧实现挂在
+  // ['approvals', …] 前缀下，onDecided 触发的 approvals 前缀失效会打中
+  // 轮询查询自身，参与「失效-重取」自持循环。
+  const pendingApprovalId = phase.stage === 'pending' ? phase.approval.id : null;
+  const approvalPollQuery = useQuery({
+    queryKey: qk.approval(pendingApprovalId ?? ''),
+    enabled: pendingApprovalId !== null,
+    queryFn: async () => {
+      const { data, error, response } = await api.GET('/api/approvals/{id}', {
+        params: { path: { id: pendingApprovalId ?? '' } },
+      });
+      if (error) {
+        throw new ApiRequestError(toApiFailure(error, response));
+      }
+      return data;
+    },
+    refetchInterval: (query) => {
+      // M5：查询出错（首次就失败，缓存无旧数据）也继续在有效期内按 3s
+      // 轮询——旧实现此时返回 false 会永久停摆，只剩本地倒计时、归零后
+      // 又显示「已过期」，正是本批要修的现象。expires_at 用本地
+      // phase.approval 兜底（出错时 query.state.data 为空）。
+      const approval = query.state.data ?? (phase.stage === 'pending' ? phase.approval : null);
+      if (!approval || approval.status !== 'pending') {
+        return false;
+      }
+      return Date.now() < new Date(approval.expires_at).getTime() + 60_000 ? 3_000 : false;
+    },
+  });
+
+  // 轮询到非 pending 终态：按服务端状态展示（GET 无 execution——approved
+  // 按 describeDecisionOutcome 的中性口径如实说明，执行结果以容器列表为
+  // 准）。转移是渲染期派生而非 effect setState（react-hooks/
+  // set-state-in-effect）：phase state 保持 pending，查询由此保持 enabled
+  // 且缓存可读；refetch 已因终态停止。
+  const polledApproval = approvalPollQuery.data;
+  const polledResolved =
+    polledApproval !== undefined &&
+    polledApproval.status !== 'pending' &&
+    phase.stage === 'pending' &&
+    phase.approval.id === polledApproval.id;
+  const effectivePhase: Phase = polledResolved
+    ? { stage: 'result', approval: polledApproval, execution: null }
+    : phase;
+
   // pending 态倒计时（同 ApprovalCard 的 1s 心跳；最终状态以服务端为准）。
+  // L6：轮询回填终态后 effectivePhase 已是 result——本地倒计时不再有意义，
+  // 定时器随之停止，不留每秒空转的 interval。
   useEffect(() => {
-    if (phase.stage !== 'pending') {
+    if (phase.stage !== 'pending' || polledResolved) {
       return;
     }
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [phase.stage]);
+  }, [phase.stage, polledResolved]);
+
+  // 轮询到终态时触发调用方失效刷新（外部系统同步，与 decide 成功同路径）。
+  // H1：通知门（containerFailures.createDecisionNotifyGate）保证同一审批
+  // 只失效一次——旧实现每次 effect 重跑都失效一次，配合列表查询更新引发
+  // 的父组件重渲染形成自持循环。onDecided 经父组件 useCallback 稳定引用，
+  // 即便依赖比较后重跑，通知门也会拦下重复失效。
+  const [notifyGate] = useState(() => createDecisionNotifyGate());
+  useEffect(() => {
+    if (!polledResolved || !target || polledApproval === undefined) {
+      return;
+    }
+    if (!notifyGate.shouldNotify(polledApproval.id)) {
+      return;
+    }
+    onDecided(target);
+  }, [polledResolved, polledApproval, target, notifyGate, onDecided]);
 
   const createMutation = useMutation({
     mutationFn: async (input: ContainerActionTarget) => {
@@ -184,14 +254,16 @@ export default function ContainerActionModal({
   // 六期直执行分支（result 且 approval=null）无审批对象，同样回退合成
   // 预览——命令即 action/容器 ID 决定，与实际下发一致。
   const preview =
-    phase.stage === 'confirm'
+    effectivePhase.stage === 'confirm'
       ? previewContainerCommand(target.runtime, target.containerId, target.action)
-      : phase.approval !== null
-        ? phase.approval.command
+      : effectivePhase.approval !== null
+        ? effectivePhase.approval.command
         : previewContainerCommand(target.runtime, target.containerId, target.action);
   const outcome =
-    phase.stage === 'result' ? describeDecisionOutcome(phase.approval, phase.execution) : null;
-  const pendingApproval = phase.stage === 'pending' ? phase.approval : null;
+    effectivePhase.stage === 'result'
+      ? describeDecisionOutcome(effectivePhase.approval, effectivePhase.execution)
+      : null;
+  const pendingApproval = effectivePhase.stage === 'pending' ? effectivePhase.approval : null;
   const remaining = pendingApproval ? new Date(pendingApproval.expires_at).getTime() - now : 0;
   // 与复用的 ApprovalCard 超时语义一致（评审发现）：pending 且倒计时归零
   // 即锁定决策按钮——过期审批点击只会得到 409，UI 不得先给可点假象。
@@ -221,7 +293,7 @@ export default function ContainerActionModal({
       footer={null}
     >
       <Space orientation="vertical" size={12} style={{ width: '100%', marginTop: 8 }}>
-        {phase.stage === 'confirm' ? (
+        {effectivePhase.stage === 'confirm' ? (
           <Typography.Text>
             {/* p4 sprint 4：正文与标题（上方 containerLabel）同口径——无名称
                 容器（name=''）回退 12 位短 ID，不再留空白（walk9）。
@@ -259,9 +331,9 @@ export default function ContainerActionModal({
                 同屏 outcome 文案同口径）。六期打磨 sprint 6：confirm 再按
                 门限预测细分「将直接执行」（免审批档），不再一律称申请。 */}
             {commandSectionLabel(
-              phase.stage,
-              phase.stage === 'confirm' ? null : phase.approval,
-              phase.stage === 'confirm' ? confirmNeedsApproval : null,
+              effectivePhase.stage,
+              effectivePhase.stage === 'confirm' ? null : effectivePhase.approval,
+              effectivePhase.stage === 'confirm' ? confirmNeedsApproval : null,
             )}
           </Typography.Text>
           <CodeBlock code={preview} language="bash" closed />
@@ -278,11 +350,37 @@ export default function ContainerActionModal({
         {outcome ? (
           <Alert
             type={
-              outcome.kind === 'success' ? 'success' : outcome.kind === 'failed' ? 'error' : 'info'
+              outcome.kind === 'success'
+                ? 'success'
+                : outcome.kind === 'failed'
+                  ? 'error'
+                  : outcome.kind === 'neutral'
+                    ? 'info'
+                    : 'warning'
             }
             showIcon
             title={outcome.message}
             description="最终状态以服务端为准。"
+          />
+        ) : null}
+
+        {/* 审批减负批：轮询回填后展示审批者备注（拒绝理由/批准说明都在
+            decide 的 note 里，此前没有任何展示位）。 */}
+        {effectivePhase.stage === 'result' &&
+        effectivePhase.approval !== null &&
+        effectivePhase.approval.note !== '' ? (
+          <Typography.Text type="secondary">
+            审批备注：{effectivePhase.approval.note}
+          </Typography.Text>
+        ) : null}
+
+        {/* 轮询失败（网络抖动/权限异常）不把等待态卡死：倒计时照走，提示
+            以服务端为准；下一次成功轮询会自动消除。 */}
+        {effectivePhase.stage === 'pending' && approvalPollQuery.isError ? (
+          <Alert
+            type="warning"
+            showIcon
+            title="审批状态查询失败，正在按本地倒计时等待；最终状态以服务端为准。"
           />
         ) : null}
 
@@ -295,7 +393,7 @@ export default function ContainerActionModal({
           />
         ) : null}
 
-        {phase.stage === 'confirm' ? (
+        {effectivePhase.stage === 'confirm' ? (
           <Space>
             <Button onClick={onClose}>取消</Button>
             {/* 六期打磨 sprint 6：按钮文案跟随预测分流——免审批档「确认执行」，
@@ -311,7 +409,7 @@ export default function ContainerActionModal({
           </Space>
         ) : null}
 
-        {phase.stage === 'pending' && editing && pendingApproval ? (
+        {effectivePhase.stage === 'pending' && editing && pendingApproval ? (
           // 六期打磨 sprint 3：编辑命令（复用 ApprovalCommandEditor 的
           // 校验/预览/请求体构造，与对话审批卡同一口径）。
           <ApprovalCommandEditor
@@ -327,7 +425,7 @@ export default function ContainerActionModal({
           />
         ) : null}
 
-        {phase.stage === 'pending' && !editing ? (
+        {effectivePhase.stage === 'pending' && !editing ? (
           <Space>
             {/* p4 sprint 2：原「稍后处理」承诺了无法兑现的操作——关闭后全产品
                 无 pending console 审批的再决策入口（无审批列表页），只能静默
@@ -383,7 +481,7 @@ export default function ContainerActionModal({
           </Space>
         ) : null}
 
-        {phase.stage === 'pending' && !canApprove && !editing ? (
+        {effectivePhase.stage === 'pending' && !canApprove && !editing ? (
           <Typography.Text type="secondary">
             等待审批者处理
             {approvalDecision === 'self'
@@ -392,19 +490,19 @@ export default function ContainerActionModal({
           </Typography.Text>
         ) : null}
 
-        {phase.stage === 'pending' && editing ? (
+        {effectivePhase.stage === 'pending' && editing ? (
           <Button onClick={() => setEditing(false)} disabled={decideMutation.isPending}>
             关闭
           </Button>
         ) : null}
 
-        {phase.stage === 'pending' ? (
+        {effectivePhase.stage === 'pending' ? (
           <Typography.Text type="secondary">
             关闭后审批将在倒计时结束时自动过期；如仍需操作，请重新发起并创建新审批。
           </Typography.Text>
         ) : null}
 
-        {phase.stage === 'result' ? (
+        {effectivePhase.stage === 'result' ? (
           <Button type="primary" onClick={onClose}>
             关闭
           </Button>

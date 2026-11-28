@@ -21,6 +21,7 @@ const KNOWN_CODES: Array<[string, string]> = [
   ['AUTH_RATE_LIMITED', '登录尝试过于频繁，请稍后再试'],
   ['ORIGIN_FORBIDDEN', '请求来源校验失败'],
   ['VALIDATION_FAILED', '表单校验未通过'],
+  ['EMAIL_IMMUTABLE', '管理员与审批者账号的邮箱不可修改；如需更换，请停用该账号后重新创建'],
   ['NOT_FOUND', '资源不存在'],
   ['CONFLICT', '资源冲突或当前状态不允许该操作'],
   ['INTERNAL', '服务器内部错误'],

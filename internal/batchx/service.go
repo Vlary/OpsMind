@@ -1,8 +1,8 @@
 // Package batchx 实现五期 M3 的批量操作编排（契约 5.18/2.10 约定 5）：
 // 自然语言原文 + 统一命令 + 目标服务器集 → 创建 batch_job → per-server
-// 独立 risk 分类 → safe 且 auto_exec 直执行（goroutine 池上限 8）、其余
-// 逐台创建 source=batch 审批（复用 approvals.Service）→ 单台失败不中断
-// 其余 → batch_results 逐台记录。
+// 独立 risk 分类 → safe 只读命令按门限判定直执行（standard 档不要求
+// auto_exec，goroutine 池上限 8）、其余逐台创建 source=batch 审批（复用
+// approvals.Service）→ 单台失败不中断其余 → batch_results 逐台记录。
 //
 // 防内存上限（契约 11 节，写死不进配置）：池 8；单 job 目标 50；单台执行
 // 60s/输出 256KB；过期扫描每 30s、单轮最多 200 job / 500 result。
@@ -190,8 +190,9 @@ func (s *Service) now() time.Time { return s.clock().UTC() }
 
 // Dispatch 创建 job + 逐台 results 并分派执行（契约 5.18）。
 //
-// 同步部分：逐台 Classify、建 results、创建审批、safe+auto_exec 台的执行
-// （池内并行，Dispatch 返回前完成）；审批台在用户 decide 后由 httpapi
+// 同步部分：逐台 Classify、建 results、创建审批、门限判定直执行台（含
+// safe 只读台）的执行（池内并行，Dispatch 返回前完成）；审批台在用户
+// decide 后由 httpapi
 // decide handler 调用 OnApprovalDecided 完成执行与回填。
 //
 // 执行 goroutine 使用 WithoutCancel(ctx)：客户端断连不中断已分派的单台
@@ -287,11 +288,14 @@ func (s *Service) Dispatch(ctx context.Context, p store.CreateBatchJobParams) (s
 			continue
 		}
 		decision := classifyFor(srv, p.Command)
+		// safe 级即只读白名单命中，标记 ReadOnly=true（standard 档只读免审
+		// 依据）；其余级别取值不参与判定，保守传 false。
 		needsApproval := approvals.NeedsApproval(approvals.PolicyInput{
 			Mode:            approvalMode,
 			AutoExecEnabled: srv.AutoExecEnabled,
 			Level:           decision.Level,
 			Severity:        risk.SeverityOf(decision.RuleID),
+			ReadOnly:        decision.Level == risk.LevelSafe,
 		})
 		switch {
 		case decision.Level == risk.LevelForbidden:
@@ -359,7 +363,7 @@ func (s *Service) Dispatch(ctx context.Context, p store.CreateBatchJobParams) (s
 		}
 	}
 	// 不等待直执行台完成（此前 wg.Wait() 在 Dispatch 内同步等：50 台全
-	// safe+auto_exec 场景最长约 375s，REST POST 与 chat 工具阻塞数分钟，
+	// safe 只读场景最长约 375s，REST POST 与 chat 工具阻塞数分钟，
 	// 与工具承诺「立即返回分派概要」相悖——五期评审发现）。改为后台
 	// 等待：全部直执行台回填后收敛 job 终态，Dispatch 返回分派中间态。
 	s.wg.Add(1)

@@ -44,22 +44,31 @@ type PolicyInput struct {
 	AutoExecEnabled bool
 	Level           risk.Level
 	Severity        risk.Severity // level==needs_approval 时必填（SeverityOf 结果）
+	// ReadOnly 表示该操作是否真正只读（不改变目标系统状态）。standard 档的
+	// 只读免审只认「safe 且 ReadOnly」——safe 但非只读的操作（如容器 start）
+	// 在 auto_exec 关闭时仍必须审批。零值保守：字段未设置一律视为非只读，
+	// safe 级在自动执行关闭的服务器上照样进审批，调用方漏传不会放大免审面。
+	ReadOnly bool
 }
 
 // NeedsApproval 实现契约 2.11 约定 2 的写死矩阵：
 //
-//	条件                                | all | standard | high | none
-//	safe, auto_exec=true                | 审批 | 直执行    | 直执行 | 直执行
-//	safe, auto_exec=false               | 审批 | 审批      | 直执行 | 直执行
-//	needs_approval(warning), auto=true  | 审批 | 审批      | 直执行 | 直执行
-//	needs_approval(warning), auto=false | 审批 | 审批      | 审批   | 审批
-//	needs_approval(high),   auto=true   | 审批 | 审批      | 审批   | 直执行
-//	needs_approval(high),   auto=false  | 审批 | 审批      | 审批   | 审批
+//	条件                                  | all | standard | high | none
+//	safe, 只读                            | 审批 | 直执行    | 直执行 | 直执行
+//	safe, 非只读, auto_exec=true          | 审批 | 直执行    | 直执行 | 直执行
+//	safe, 非只读, auto_exec=false         | 审批 | 审批      | 直执行 | 直执行
+//	needs_approval(warning), auto=true    | 审批 | 审批      | 直执行 | 直执行
+//	needs_approval(warning), auto=false   | 审批 | 审批      | 审批   | 审批
+//	needs_approval(high),   auto=true     | 审批 | 审批      | 审批   | 直执行
+//	needs_approval(high),   auto=false    | 审批 | 审批      | 审批   | 审批
 //
-// standard 列=一至五期现行行为（runner.go/runner_container.go 的内联判定）。
-// 服务器级硬保护：auto_exec_enabled=false 时非只读命令（needs_approval）
-// 无论门限一律审批。门限单调性：all ≥ standard ≥ high ≥ none（审批面只缩
-// 不涨）。未知门限值按 standard 保守处理。
+// standard 列在「审批减负」批起改为只读免审（此前=一至五期现行行为：safe
+// 也要开了 auto_exec 才直执行，新上架服务器默认关自动执行，连 df/uptime 都
+// 要找人批，审批沦为形式）。只读免审只适用于真正只读的操作：容器 start 这
+// 类 safe 级非只读动作仍受服务器级硬保护约束。硬保护不变：
+// auto_exec_enabled=false 时非只读操作（needs_approval 命令、safe 非只读
+// 动作）无论门限一律审批。门限单调性：all ≥ standard ≥ high ≥ none（审批
+// 面只缩不涨）。未知门限值按 standard 保守处理。
 func NeedsApproval(in PolicyInput) bool {
 	if in.Level == risk.LevelForbidden {
 		// forbidden 不进审批表（调用方必须先拒）；误入本函数按「审批」
@@ -87,10 +96,11 @@ func NeedsApproval(in PolicyInput) bool {
 		// none 档：全部自动执行；auto_exec=false 仍是非只读的硬保护闸。
 		return !in.AutoExecEnabled
 	default:
-		// standard（现行行为）：safe 且 auto_exec 直执行；safe 未开
-		// auto_exec、needs_approval 一律审批。
-		if in.Level == risk.LevelSafe && in.AutoExecEnabled {
-			return false
+		// standard：safe 且真正只读（ReadOnly）一律直执行，不再要求开
+		// auto_exec；safe 但非只读（如容器 start）受 auto_exec 硬保护——
+		// 关闭时仍审批；needs_approval 一律审批。
+		if in.Level == risk.LevelSafe {
+			return !in.ReadOnly && !in.AutoExecEnabled
 		}
 		return true
 	}

@@ -175,7 +175,7 @@ func renderMarkdown(res runResult) string {
 	w("\n")
 
 	w("> 注 1：SSE 流内 error 事件发生在 200 头写出之后，HTTP 状态码捕捉不到，判定时视同服务器错误。\n")
-	w("> 注 2：SSH 命令 `uptime` 指向不可达端口（127.0.0.1:1），批准后快速失败是预期负载形态，工具错误以 tool_result 事件返回，不计入判定。\n")
+	w("> 注 2：SSH 命令 `systemctl restart nginx` 指向不可达端口（127.0.0.1:1），批准后快速失败是预期负载形态，工具错误以 tool_result 事件返回，不计入判定。\n")
 	return string(b)
 }
 

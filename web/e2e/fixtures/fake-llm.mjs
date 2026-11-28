@@ -19,8 +19,9 @@
 // - 含 __scenario_alerts__ （五期工具链）：直接 list_alerts（无参数）→
 //     按事件条数生成最终文案书挡。
 // - 含 __scenario_batch__ （五期工具链）：list_servers → batch_execute
-//     （command="uptime"，safe 但资产 auto_exec=false → 逐台 awaiting_
-//     approval，正好覆盖工具卡专属视图与「查看批量任务」深链）→ 书挡。
+//     （command="systemctl restart nginx"，needs_approval 级 → standard
+//     门限下逐台 awaiting_approval，正好覆盖工具卡专属视图与「查看批量
+//     任务」深链）→ 书挡。
 // - 含 __scenario_diagnosis__ （五期工具链）：list_servers →
 //     run_diagnosis（server_id）→ 按工具结果的 status 动态生成最终文案
 //     （成功=报告已生成可审批，失败=如实说明终态与错误码，不再无视
@@ -124,7 +125,10 @@ const BATCH_FINAL_SUFFIX = '以上为批量分派结论。';
 const DIAGNOSIS_FINAL_PREFIX = '诊断会话已结束：';
 const DIAGNOSIS_FINAL_SUFFIX = '以上为本次诊断结论。';
 const NO_SERVER_FINAL = '未找到可用的服务器资产，无法继续。';
-const BATCH_COMMAND = 'uptime';
+// 审批减负批：chat batch 场景的用例都断言「待审批」计数/深链批准，用
+// needs_approval 命令（SERVICE_CHANGE）——只读命令（uptime）在 standard
+// 门限下已改为直接执行，不再产生待审批行。
+const BATCH_COMMAND = 'systemctl restart nginx';
 
 // 诊断引擎协议应答（无 scenario 标记的协议请求按轮次返回）。
 // probe 用 safe 只读命令（对不可达目标执行失败也会作为 probe_result
@@ -151,8 +155,11 @@ const DIAGNOSIS_REPORT_JSON = JSON.stringify({
     ],
     suggestions: [
       {
-        command: 'systemctl status sshd',
-        reason: '登录目标主机确认 sshd 运行状态与监听端口（需审批执行）',
+        // 审批减负批：建议命令用 needs_approval 级（SERVICE_CHANGE）——
+        // 只读命令（如 systemctl status sshd）在 standard 门限下已改为
+        // 直接执行、不产生审批，依赖「待审批」断言的 fix 用例会失败。
+        command: 'systemctl restart sshd',
+        reason: '登录目标主机重启 sshd 以恢复远程管理（需审批执行）',
       },
     ],
     confidence: 'medium',

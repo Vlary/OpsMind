@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { components } from '../../../api/schema';
 import {
   commandSectionLabel,
+  createDecisionNotifyGate,
   describeContainerFailure,
   describeDecisionOutcome,
   previewContainerCommand,
@@ -173,6 +174,13 @@ describe('describeDecisionOutcome（契约 8.7：execution 回填 exit_code/dura
     });
   });
 
+  it('expired：pending 轮询回填的过期审批按全站「已过期」口径（不再报 expired 裸值）', () => {
+    expect(describeDecisionOutcome(makeApproval({ status: 'expired' }), null)).toEqual({
+      kind: 'denied',
+      message: '已过期，命令未执行',
+    });
+  });
+
   it('approved + execution exit 0：成功并展示 exit 与时长', () => {
     const outcome = describeDecisionOutcome(makeApproval({ status: 'approved' }), {
       exit_code: 0,
@@ -215,10 +223,14 @@ describe('describeDecisionOutcome（契约 8.7：execution 回填 exit_code/dura
     expect(outcome.message).not.toContain('—');
   });
 
-  it('approved + execution null（chat 形状兜底）：只报已批准', () => {
-    expect(describeDecisionOutcome(makeApproval({ status: 'approved' }), null).message).toBe(
-      '已批准',
-    );
+  it('approved + execution null（轮询回填 / chat 形状兜底）：中性口径如实说明，不报成功', () => {
+    // H2：后端执行失败不回滚审批状态，失败信息只在 decide 响应里——
+    // 发起人经 GET /api/approvals/{id} 轮询拿不到执行结果，绿色「已批准」
+    // 会让其误以为变更已生效。中性 kind（弹窗渲染 info 色而非 success）。
+    const outcome = describeDecisionOutcome(makeApproval({ status: 'approved' }), null);
+    expect(outcome.kind).toBe('neutral');
+    expect(outcome.message).toContain('服务端已尝试执行');
+    expect(outcome.message).toContain('以容器列表为准');
   });
 
   it('非终态（decide 前的理论形状）报未生效', () => {
@@ -250,6 +262,46 @@ describe('commandSectionLabel（p4 sprint 5 walk5：命令区标签按阶段取�
 
   it('result 拒绝路径：命令从未执行，标签为未执行命令（与 outcome 同口径）', () => {
     expect(commandSectionLabel('result', makeApproval({ status: 'denied' }))).toBe('未执行命令');
+  });
+
+  it('result 过期路径（轮询回填）：命令从未执行，标签跟随 outcome 为未执行命令（L1）', () => {
+    // 旧实现只认 denied——expired 时 outcome 是「已过期，命令未执行」而
+    // 标签仍是「已执行命令」，同屏自相矛盾。
+    expect(commandSectionLabel('result', makeApproval({ status: 'expired' }))).toBe('未执行命令');
+  });
+});
+
+describe('createDecisionNotifyGate（H1 回归锁：终态只通知一次）', () => {
+  // 旧实现的等价行为：polledResolved 持续为真时 effect 每次重跑都调用
+  // onDecided（无去重）——失效容器列表 → 列表查询更新 → 父组件重渲染 →
+  // effect 再跑，永不收敛。本用例以「终态审批反复到达 N 次」模拟该循环：
+  // 通知门必须只放行首次；对照的旧策略（无门）会放行 N 次，测试在旧
+  // 实现语义下必然失败。
+  function simulateNotifyLoop(shouldNotify: (id: string | null | undefined) => boolean): number {
+    let notified = 0;
+    // 同一审批 id 连续 5 次到达终态（模拟列表失效引发的 5 轮父组件重渲染）。
+    for (let round = 0; round < 5; round++) {
+      if (shouldNotify('apr-terminal')) {
+        notified += 1;
+      }
+    }
+    return notified;
+  }
+
+  it('同一终态审批反复到达只通知一次（旧实现会通知 5 次）', () => {
+    const gate = createDecisionNotifyGate();
+    expect(simulateNotifyLoop(gate.shouldNotify)).toBe(1);
+    // 对照：旧实现的恒放行策略在同样的循环下通知 5 次。
+    expect(simulateNotifyLoop(() => true)).toBe(5);
+  });
+
+  it('不同审批各自通知一次；空 id 不通知', () => {
+    const gate = createDecisionNotifyGate();
+    expect(gate.shouldNotify('apr-1')).toBe(true);
+    expect(gate.shouldNotify('apr-1')).toBe(false);
+    expect(gate.shouldNotify('apr-2')).toBe(true);
+    expect(gate.shouldNotify(null)).toBe(false);
+    expect(gate.shouldNotify(undefined)).toBe(false);
   });
 });
 

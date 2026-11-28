@@ -60,8 +60,12 @@ test.describe('RDP 断开后秒点新建会话（真链路）', () => {
       timeout: 20_000,
     });
 
-    // 会话列表出现该服务器的「进行中」行。
-    const row = page.locator('.ant-table-row', { hasText: 'p2s4-win-fast-retry' }).first();
+    // 会话列表出现该服务器的「进行中」行（限定到会话列表表格：管理员
+    // 在本页还有「授权管理」表格，行内同样出现服务器名）。
+    const row = page
+      .getByTestId('rdp-session-list')
+      .locator('.ant-table-row', { hasText: 'p2s4-win-fast-retry' })
+      .first();
     await expect(row).toContainText('进行中');
 
     // 主动断开。
@@ -78,21 +82,26 @@ test.describe('RDP 断开后秒点新建会话（真链路）', () => {
     // 校验返回 409 RDP_SESSION_EXISTS，页面给出场景化文案而非裸通用
     // 报错（修复前：「该服务器已有活动 RDP 会话（server already has
     // an active rdp session）」，无任何引导）。
+    // 授权长期有效：对同一服务器重复申请会被 409 拒绝，夹具容忍并返回。
     await createApprovedGrant(page, rdpServer.id, 'rdp');
     await page.getByRole('button', { name: /新建会话/ }).click();
     const alert = page.locator('.ant-alert-error');
     await expect(alert).toBeVisible({ timeout: 20_000 });
-    await expect(alert).toContainText('该服务器已有活动 RDP 会话');
-    await expect(alert).toContainText('若您刚断开上一会话');
-    await expect(alert).toContainText('数秒内完成收尾');
-    // 第 4 轮走查 medium：409 不再消费 grant，文案明确授权未消耗、无需重新申请。
-    await expect(alert).toContainText('本次授权未被消耗');
-    await expect(alert).toContainText('无需重新申请');
+    // 00017 走查：真后端的 409 体带占用者显示名（holder_display_name），
+    // 前端走点名占用者的文案——不再是「若您刚断开上一会话…」的时序
+    // 文案；「本次授权未被消耗/无需重新申请」随消费概念一起删除
+    //（授权批准后长期有效、不因 409 消耗）。
+    await expect(alert).toContainText('该服务器上的会话正由');
+    await expect(alert).toContainText('同一服务器同时只允许一个活动会话');
+    await expect(alert).not.toContainText('该服务器已有活动 RDP 会话');
+    await expect(alert).not.toContainText('本次授权未被消耗');
+    await expect(alert).not.toContainText('无需重新申请');
     await expect(alert).not.toContainText('server already has an active rdp session');
 
     // 文案引导的直接重试真实可行：越过服务端收尾窗口（约 2.3s）后
     // 重连（409 已把 active 会话视图收起，「连接」按钮重新可用）。
     await page.waitForTimeout(4000);
+    // 同上：夹具 409 容忍后直接重连（服务端收尾已完成）。
     await createApprovedGrant(page, rdpServer.id, 'rdp');
     await page.getByRole('button', { name: /连\s*接/ }).click();
     await expect(page.locator('.ant-tag', { hasText: '已连接' }).first()).toBeVisible({
@@ -132,7 +141,10 @@ test.describe('终端断开后会话列表乐观结束（真链路：假 sshd）
     await expect(
       page.locator('[data-testid="term-viewport"]').getByText(/fake-sshd ready/),
     ).toBeVisible({ timeout: 20_000 });
-    const row = page.locator('.ant-table-row', { hasText: 'p2s4-term-optimistic' }).first();
+    const row = page
+      .getByTestId('term-session-list')
+      .locator('.ant-table-row', { hasText: 'p2s4-term-optimistic' })
+      .first();
     await expect(row).toContainText('进行中');
 
     // 手动断开：同一次点击里页头转「已结束」、列表该行被乐观置为已结束

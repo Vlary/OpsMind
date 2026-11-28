@@ -977,7 +977,8 @@ func (r *Runner) executeToolCall(ctx context.Context, conv store.Conversation, i
 		var a batchExecuteArgs
 		argsOK = decodeStrictArgs(args, &a) == nil
 		// 工具整体按 needs_approval 语义建模（契约 7.2：M3）——实际逐台
-		// 分类在 batchx 内完成，safe+auto_exec 直跑、不因工具级标记强制审批。
+		// 分类在 batchx 内完成，safe 只读按门限判定直跑、不因工具级标记
+		// 强制审批。
 		riskLevel = string(risk.LevelNeedsApproval)
 	case ToolRunDiagnosis:
 		var a runDiagnosisArgs
@@ -1453,12 +1454,15 @@ func (r *Runner) runSSHExec(ctx context.Context, conv store.Conversation, rec st
 	// 六期 BE-P（契约 2.11 约定 2）：审批判定收敛到统一策略函数——
 	// 门限 × auto_exec × level × severity（severity 仅 needs_approval 参与，
 	// risk.SeverityOf 为静态 map 查找）。替换一至五期的内联
-	// 「auto_exec_enabled && LevelSafe」判定。
+	// 「auto_exec_enabled && LevelSafe」判定。safe 级只读白名单命令标记
+	// ReadOnly=true（standard 档只读免审的依据）；needs_approval/forbidden
+	// 的取值不参与判定，保守传 false。
 	needsApproval := approvals.NeedsApproval(approvals.PolicyInput{
 		Mode:            approvalMode,
 		AutoExecEnabled: srv.AutoExecEnabled,
 		Level:           decision.Level,
 		Severity:        risk.SeverityOf(decision.RuleID),
+		ReadOnly:        decision.Level == risk.LevelSafe,
 	})
 
 	approvalID := ""

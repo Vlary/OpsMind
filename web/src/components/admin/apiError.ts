@@ -141,7 +141,10 @@ export const CODE_MESSAGES: Record<string, string> = {
   NO_SECOND_APPROVER:
     '可承担审批职责的启用账号（管理员 + 审批者合计）不足 2 个，无法执行需第二人批准的操作',
   POLICY_STALE: '策略目标已变化，请重新发起变更',
-  TERMINAL_APPROVAL_REQUIRED: '终端/桌面会话需要他人批准的单次授权',
+  // 00017：没有有效终端/RDP 授权时开会话返回 403 该码——授权经他人批准后
+  // 长期有效，直到管理员撤销；申请入口在终端/桌面页。
+  TERMINAL_APPROVAL_REQUIRED:
+    '该服务器需要先获得他人批准的授权才能开会话；请在终端/桌面页申请授权',
   TERMINAL_GRANT_KIND_MISMATCH: '授权类型与终端/桌面不匹配',
   AUDIT_CHAIN_BROKEN: '审计哈希链校验失败',
   LAST_ADMIN: '不能停用或降级最后一个管理员',
@@ -150,8 +153,13 @@ export const CODE_MESSAGES: Record<string, string> = {
   // 创建用户/重置密码恒 503，只显示「通知通道不可用」+ 英文 detail 会让
   // 管理员无处下手；这里给出需要设置的环境变量与 README 章节。
   DELIVERY_UNAVAILABLE:
-    '通知通道不可用：请在服务端配置 AIOPS_SMTP_HOST / AIOPS_SMTP_PORT / AIOPS_SMTP_FROM 后重试（详见 README 的「主要环境变量」与「生产部署」章节）',
+    '通知通道不可用，邀请或重置链接无法投递：可在服务端配置 SMTP（AIOPS_SMTP_HOST / AIOPS_SMTP_PORT / AIOPS_SMTP_FROM）后重试，或在主机上运行 aiops user invite 创建账号，并把打印出的邀请链接转交给对方',
+  // 密码强度等校验失败的具体中文原因在 400 的 message 里（internal/auth
+  // newPasswordWeakness），describeFailure 对本码优先透出后端原因。
   VALIDATION_FAILED: '表单校验未通过',
+  // 契约 12.8：admin/approver 的登记邮箱是密码重置通道，冻结不可改；
+  // 需要换邮箱只能停用后重建。后端 message 是英文长句，中文已完整表达。
+  EMAIL_IMMUTABLE: '管理员与审批者账号的邮箱不可修改；如需更换，请停用该账号后重新创建',
   NOT_FOUND: '资源不存在',
   CONFLICT: '资源冲突或当前状态不允许该操作',
   INTERNAL: '服务器内部错误',
@@ -239,6 +247,10 @@ const GENERIC_STORE_MESSAGES = new Set([
   'ssh connection test failed',
   'winrm connection test failed',
   'database connection test failed',
+  // VALIDATION_FAILED 的裸校验兜底（internal/httpapi/validate.go 与各
+  // handler 的固定 message），无额外信息量，不拼进「表单校验未通过（…）」。
+  'invalid request',
+  'invalid request body',
   // 供应商测试/拉取模型同构兜底：后端修复后正常带 ": <原因>" 后缀
   // （dial 拒绝 / no such host / status 500 等），仅裸短语时不拼进文案。
   'provider request failed',
@@ -251,6 +263,10 @@ const GENERIC_STORE_MESSAGES = new Set([
   // 「网络异常…（网络异常…）」。
   '网络异常，请检查连接后重试',
 ]);
+
+// 是否含中日韩文字（汉字/假名/谚文）：VALIDATION_FAILED 判定 message 是否
+// 面向用户——后端刻意写给用户看的原因都是中文（internal/auth 密码策略等）。
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 export function describeFailure(failure: ApiFailure): string {
   // 403 已在 api/client.ts 归一化为 { code: 'FORBIDDEN', message: '无权访问' }；
@@ -265,7 +281,31 @@ export function describeFailure(failure: ApiFailure): string {
   if (failure.code === 'DELIVERY_UNAVAILABLE') {
     return CODE_MESSAGES.DELIVERY_UNAVAILABLE ?? '通知通道不可用，请先配置 SMTP 后重试';
   }
+  // admin/approver 邮箱冻结（EMAIL_IMMUTABLE）的语义在中文映射里已完整
+  // 表达且可操作；后端 message 是英文长句，不拼接（同 SELF_REDEEM_FORBIDDEN）。
+  if (failure.code === 'EMAIL_IMMUTABLE') {
+    return CODE_MESSAGES.EMAIL_IMMUTABLE ?? '该账号的邮箱不可修改';
+  }
   const message = failure.message.trim();
+  // 校验失败（审批减负批修正）：后端 273 处 VALIDATION_FAILED 几乎全是
+  // 英文技术报错（invalid host / invalid email / name must be 1..100
+  // characters …），原样上屏对用户没有信息量——恢复「表单校验未通过
+  // （后端原因）」格式；只有确实面向用户的 message 才直接透出：internal
+  // /auth 的密码强度原因是刻意写成中文的（恒以「新密码」开头，含中日韩
+  // 文字的判定已覆盖），其余含中日韩文字的 message 同样视为面向用户。
+  // 兜底裸短语（invalid request body 等）仍只显示中文映射。
+  if (failure.code === 'VALIDATION_FAILED') {
+    const generic = message === '' || GENERIC_STORE_MESSAGES.has(message.toLowerCase());
+    const userFacing =
+      !generic && (message.startsWith('新密码') || CJK_CHAR_RE.test(message));
+    if (userFacing) {
+      return message;
+    }
+    const informative = !generic;
+    return informative
+      ? `${CODE_MESSAGES.VALIDATION_FAILED ?? '表单校验未通过'}（${message}）`
+      : CODE_MESSAGES.VALIDATION_FAILED ?? '表单校验未通过';
+  }
   let localized = CODE_MESSAGES[failure.code];
   // 二期 2.7：连接测试按 os/auth_method 路由 SSH 或 WinRM，两通道同用
   // SERVER_TEST_FAILED（错误码不变，契约 9.6）；但弹窗文案按通道区分——

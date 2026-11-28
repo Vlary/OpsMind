@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// CreateUserParams 是创建用户参数。Role 为空时落默认角色（operator）；
+// CreateUserParams 是创建用户参数。Role 为空时落兜底角色（auditor）；
 // Enabled=false 表示创建即停用（邀请未接受，登录一律 401）。
 type CreateUserParams struct {
 	Username           string
@@ -20,9 +20,12 @@ type CreateUserParams struct {
 
 // UpdateUserParams 是用户角色/启停/展示名/邮箱更新参数；nil 表示不修改。
 //
-// Email 只用于「同名未激活账号重发邀请」：管理员在创建表单里填了新邮箱时，
-// 账号行与投递目标必须同步更新，否则邀请会继续落到旧地址（第 9 轮走查
-// medium）。PATCH /api/users 不暴露该字段。
+// Email 有两个入口：「同名未激活账号重发邀请」（管理员在创建表单里填了新
+// 邮箱时，账号行与投递目标必须同步更新，否则邀请会继续落到旧地址——第 9
+// 轮走查 medium）与 PATCH /api/users 的可选 email 字段（已激活 operator/
+// auditor 换邮箱：重置密码链接永远发到登记邮箱，不允许换会让恢复路径锁死
+// 在入职时的地址）。长度上限 254 字符（RFC 5321）与 admin/approver 冻结
+// 由 HTTP/offline 调用方校验，store 只落值。
 type UpdateUserParams struct {
 	Role        *Role
 	Enabled     *bool

@@ -421,6 +421,45 @@ func TestExecuteTelnetTruncation(t *testing.T) {
 	}
 }
 
+// TestExecuteRejectsNewline 验证换行纵深防御（risk 分册之外的第二道闸）：
+// 命令体内含 \r/\n 一律拒绝且不触碰设备（fake 未收到任何行）；仅尾部换行
+// 的单命令不误伤（sendLine 自身追加的行尾 CRLF 不在检查范围）。
+func TestExecuteRejectsNewline(t *testing.T) {
+	pool := newTestPool()
+	for _, cmd := range []string{
+		"show version\nreload",
+		"show version\rreload",
+		"show version\r\nwrite erase",
+		"reload\nwrite erase",
+		" reload\nwrite erase ", // 首尾空白不掩盖内部换行
+	} {
+		fd := newFakeDevice(t, BrandCisco, "ok")
+		tgt := netTarget(fd, BrandCisco)
+		tgt.Port = fd.port(t)
+		if _, err := pool.Execute(t.Context(), tgt, RunRequest{Command: cmd, Timeout: time.Second}); err == nil {
+			t.Errorf("Execute(%q) want error, got nil", cmd)
+		} else if !strings.Contains(err.Error(), "CR/LF") {
+			t.Errorf("Execute(%q) error = %v, want CR/LF rejection", cmd, err)
+		}
+		if got := fd.received(); len(got) != 0 {
+			t.Errorf("Execute(%q) reached the device: %v", cmd, got)
+		}
+	}
+
+	// 尾部换行（执行器外的拷贝粘贴残留）不误伤：TrimSpace 后是单命令，
+	// 走正常执行路径。
+	fd := newFakeDevice(t, BrandCisco, "ok")
+	tgt := netTarget(fd, BrandCisco)
+	tgt.Port = fd.port(t)
+	res, err := pool.Execute(t.Context(), tgt, RunRequest{Command: "show version\n", Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("execute trailing-newline command: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Errorf("exit code = %d (output=%q)", res.ExitCode, res.Combined)
+	}
+}
+
 // TestInvalidateIdempotent 验证 Invalidate 幂等且对未知设备为空操作。
 func TestInvalidateIdempotent(t *testing.T) {
 	pool := newTestPool()

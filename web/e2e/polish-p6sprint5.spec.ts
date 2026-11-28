@@ -89,7 +89,7 @@ test.describe('六期打磨 sprint 5：审计命令批准与审批行命令摘�
     });
 
     // 本会话 ID 精确定位（并行 spec 也会产生 command.approved 行——例如
-    // 批量改写用例的 uptime，取 items[0] 会串台）。
+    // 批量原命令用例的 systemctl restart nginx，取 items[0] 会串台）。
     const cid = conversationIdOf(page);
     let approvedRow:
       | { action: string; detail: Record<string, unknown>; conversation_id: string | null }
@@ -197,7 +197,7 @@ test.describe('六期打磨 sprint 5：审计命令批准与审批行命令摘�
 // 3. 批量详情：00012 起审批禁止改写，执行行恒为原命令
 // ---------------------------------------------------------------------------
 test.describe('六期打磨 sprint 5：批量详情执行原命令（禁止改写）', () => {
-  test('批准原命令 uptime 后，详情行显示 uptime 且无「用户改写」标注', async ({ page }) => {
+  test('批准原命令 systemctl restart nginx 后，详情行显示原命令且无「用户改写」标注', async ({ page }) => {
     const name = `e2e-batch-p6s5-${Date.now()}`;
     const created = await page.request.post('/api/servers', {
       headers: { Origin: ORIGIN },
@@ -216,7 +216,9 @@ test.describe('六期打磨 sprint 5：批量详情执行原命令（禁止改�
 
     await page.goto('/batch');
     await expect(page.getByPlaceholder('df -h /')).toBeVisible();
-    await page.getByPlaceholder('df -h /').fill('uptime');
+    // 审批减负批：用 needs_approval 命令保证真的进审批（只读命令在
+    // auto_exec=false 的服务器上会直接执行，不再产生待审批行）。
+    await page.getByPlaceholder('df -h /').fill('systemctl restart nginx');
     await page.getByRole('combobox', { name: '目标服务器' }).click();
     const option = page.locator('.ant-select-item-option', { hasText: name }).first();
     for (let i = 0; i < 120 && !(await option.isVisible()); i++) {
@@ -244,13 +246,13 @@ test.describe('六期打磨 sprint 5：批量详情执行原命令（禁止改�
     await modal.getByRole('button', { name: '批准原命令' }).click();
 
     // 假 sshd 拒绝 exec（夹具只服务终端 PTY）→ 行落「执行失败」；执行的是
-    // 审批原命令 uptime，不得出现「用户改写」标注。
+    // 审批原命令 systemctl restart nginx，不得出现「用户改写」标注。
     await expect(drawer.getByText('执行失败').first()).toBeVisible({ timeout: 30_000 });
     const row = drawer.locator('.ant-table-row', { hasText: name }).first();
     await expect(row).toBeVisible();
     await expect(row.getByText('用户改写')).toHaveCount(0);
     await expect(row.getByText('实际执行')).toHaveCount(0);
-    await expect(row.locator('.opsmind-admin-mono')).toContainText('uptime');
+    await expect(row.locator('.opsmind-admin-mono')).toContainText('systemctl restart nginx');
     await expect(row).not.toContainText('whoami');
   });
 });

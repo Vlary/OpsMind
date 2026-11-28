@@ -351,7 +351,9 @@ func TestClassifyUncoveredCommandFamilies(t *testing.T) {
 
 		// 无命令词但含替换的段
 		{"substitution without command", "<`id`", LevelNeedsApproval, "DEFAULT_ASK"},
-		{"process substitution", "wc <(cat /etc/shadow)", LevelNeedsApproval, "DEFAULT_ASK"},
+		// 进程替换里的 cat /etc/shadow 命中敏感文件读取拦截：RuleID 由
+		// DEFAULT_ASK 变 SENSITIVE_FILE_READ（级别不变 needs_approval）。
+		{"process substitution", "wc <(cat /etc/shadow)", LevelNeedsApproval, "SENSITIVE_FILE_READ"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

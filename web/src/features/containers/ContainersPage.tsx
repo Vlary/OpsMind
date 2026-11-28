@@ -28,7 +28,7 @@ import {
   Typography,
 } from 'antd';
 import type { TableColumnsType } from 'antd';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { api } from '../../api/client';
 import { qk } from '../../api/queryKeys';
@@ -205,14 +205,19 @@ export default function ContainersPage() {
 
   // decide 完成（含拒绝）：失效容器列表/详情与 approvals 相关键
   // （契约 8.4 四期失效规则；container-logs 不失效）。console 审批无
-  // conversation 维度，approvals 按前缀整体失效。
-  const handleDecided = (target: ContainerActionTarget) => {
-    void queryClient.invalidateQueries({ queryKey: qk.containers(target.serverId) });
-    void queryClient.invalidateQueries({
-      queryKey: qk.container(target.serverId, target.containerId),
-    });
-    void queryClient.invalidateQueries({ queryKey: ['approvals'] });
-  };
+  // conversation 维度，approvals 按前缀整体失效。H1：useCallback 固定
+  // 引用——弹窗的终态通知 effect 依赖本回调，匿名新引用会在每次渲染后
+  // 触发 effect 重跑（配合通知门去重之外的第二道保险）。
+  const handleDecided = useCallback(
+    (target: ContainerActionTarget) => {
+      void queryClient.invalidateQueries({ queryKey: qk.containers(target.serverId) });
+      void queryClient.invalidateQueries({
+        queryKey: qk.container(target.serverId, target.containerId),
+      });
+      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+    },
+    [queryClient],
+  );
 
   const runtime = selectedServer?.container_runtime ?? '';
   // runtime 已知为 none/containerd：直接空态说明，不发请求（下拉本应禁用，

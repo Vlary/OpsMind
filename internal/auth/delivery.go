@@ -28,6 +28,13 @@ type Deliverer interface {
 	DeliverToken(ctx context.Context, kind store.UserTokenKind, email, username, rawToken string, expiresAt time.Time) error
 }
 
+// emailChangeNotifier 是投递通道的可选扩展能力：账号邮箱被管理员变更时
+// 向旧邮箱投递一封不含任何令牌的通知。用窄接口探测而不是扩 Deliverer，
+// 让既有实现与测试替身无需跟着加方法。
+type emailChangeNotifier interface {
+	NotifyEmailChanged(ctx context.Context, oldEmail, username string) error
+}
+
 // SetDeliverer 在装配期注入投递通道（构造后可替换，读写加锁）。
 func (s *Service) SetDeliverer(d Deliverer) {
 	s.deliverMu.Lock()
@@ -57,4 +64,22 @@ func (s *Service) DeliverToken(ctx context.Context, kind store.UserTokenKind, em
 		return errors.Join(ErrDeliveryUnavailable, err)
 	}
 	return nil
+}
+
+// NotifyEmailChanged 向账号的旧邮箱投递「你的邮箱已被管理员变更」通知。
+//
+// 这封邮件不含任何令牌或链接，投递失败没有安全后果：调用方（HTTP 换邮箱
+// 路径）只记日志、不回滚邮箱变更——与「invite/reset 令牌投递失败整体
+// 回滚」的区别（docs/CONTRACT.md 12.6）。无通道或通道不支持通知时返回
+// ErrDeliveryUnavailable，语义同样是「通知未发出，变更不受影响」。
+func (s *Service) NotifyEmailChanged(ctx context.Context, oldEmail, username string) error {
+	d := s.currentDeliverer()
+	if d == nil || oldEmail == "" {
+		return ErrDeliveryUnavailable
+	}
+	n, ok := d.(emailChangeNotifier)
+	if !ok {
+		return ErrDeliveryUnavailable
+	}
+	return n.NotifyEmailChanged(ctx, oldEmail, username)
 }

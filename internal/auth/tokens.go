@@ -25,18 +25,48 @@ func (s *Service) IssueInviteTokenTx(ctx context.Context, tx store.Store, user s
 	if !s.CanDeliver() {
 		return store.UserToken{}, ErrDeliveryUnavailable
 	}
-	if !role.Valid() {
-		return store.UserToken{}, store.ErrInvalid
-	}
-	if user.Username == "" || user.Email == "" {
-		return store.UserToken{}, store.ErrInvalid
-	}
-	raw, hash, err := NewSessionToken()
+	raw, token, err := s.createInviteToken(ctx, tx, user, role, creatorID, creatorIP, "smtp", OneTimeTokenTTL)
 	if err != nil {
 		return store.UserToken{}, err
 	}
+	if err := s.DeliverToken(ctx, store.UserTokenInvite, user.Email, user.Username, raw, token.ExpiresAt); err != nil {
+		return store.UserToken{}, err
+	}
+	return token, nil
+}
+
+// IssueInviteTokenOfflineTx 与 IssueInviteTokenTx 相同，但不要求投递通道、
+// 不投递：主机侧 `aiops user invite` 离线建号的唯一入口（无 SMTP 的自托管
+// 部署造不出第二个账号）。返回 token 明文，由 CLI 打印到终端一次；
+// delivered_channel 记为 offline，兑换规则（一次性、过期失效、SELF_REDEEM）
+// 与 SMTP 邀请完全一致。ttl 由调用方钳制（0 回落 OneTimeTokenTTL）。
+func (s *Service) IssueInviteTokenOfflineTx(ctx context.Context, tx store.Store, user store.User, role store.Role, creatorID, creatorIP string, ttl time.Duration) (store.UserToken, string, error) {
+	if ttl <= 0 {
+		ttl = OneTimeTokenTTL
+	}
+	raw, token, err := s.createInviteToken(ctx, tx, user, role, creatorID, creatorIP, "offline", ttl)
+	if err != nil {
+		return store.UserToken{}, "", err
+	}
+	return token, raw, nil
+}
+
+// createInviteToken 是邀请签发的公共路径：生成 token 明文并落库（只存
+// SHA-256）。channel 记入 delivered_channel（smtp/offline）；明文交给调用方
+// 投递或打印。
+func (s *Service) createInviteToken(ctx context.Context, tx store.Store, user store.User, role store.Role, creatorID, creatorIP, channel string, ttl time.Duration) (string, store.UserToken, error) {
+	if !role.Valid() {
+		return "", store.UserToken{}, store.ErrInvalid
+	}
+	if user.Username == "" || user.Email == "" {
+		return "", store.UserToken{}, store.ErrInvalid
+	}
+	raw, hash, err := NewSessionToken()
+	if err != nil {
+		return "", store.UserToken{}, err
+	}
 	now := s.cfg.Clock().UTC()
-	expires := now.Add(OneTimeTokenTTL)
+	expires := now.Add(ttl)
 	token, err := tx.Users().CreateToken(ctx, store.CreateUserTokenParams{
 		Kind:             store.UserTokenInvite,
 		Username:         user.Username,
@@ -46,16 +76,13 @@ func (s *Service) IssueInviteTokenTx(ctx context.Context, tx store.Store, user s
 		ExpiresAt:        expires,
 		CreatedBy:        optionalString(creatorID),
 		CreatorIP:        creatorIP,
-		DeliveredChannel: "smtp",
+		DeliveredChannel: channel,
 		CreatedAt:        now,
 	})
 	if err != nil {
-		return store.UserToken{}, err
+		return "", store.UserToken{}, err
 	}
-	if err := s.DeliverToken(ctx, store.UserTokenInvite, user.Email, user.Username, raw, expires); err != nil {
-		return store.UserToken{}, err
-	}
-	return token, nil
+	return raw, token, nil
 }
 
 // IssueResetToken 为已存在用户签发一次性 reset token 并投递。
@@ -107,7 +134,8 @@ func (s *Service) IssueResetTokenTx(ctx context.Context, tx store.Store, user st
 // AcceptTokenAudited，让审计与 token/用户变更同事务提交。
 //
 // invite：激活已存在的停用用户（或补建缺失行）；reset：重置已存在用户密码。
-// 两种兑换都会吊销该用户全部 auth session。创建者 IP 兑换返回 ErrSelfRedeem。
+// 两种兑换都会吊销该用户全部 auth session。创建者 IP 兑换返回 ErrSelfRedeem；
+// 新密码须满足 ValidateNewPassword 强度策略，否则返回 ErrPasswordInvalid。
 func (s *Service) AcceptToken(ctx context.Context, rawToken, newPassword, displayName, ip string) (store.UserTokenKind, string, error) {
 	kind, userID, _, err := s.AcceptTokenAudited(ctx, rawToken, newPassword, displayName, ip, nil)
 	return kind, userID, err
@@ -141,6 +169,13 @@ func (s *Service) AcceptTokenAudited(ctx context.Context, rawToken, newPassword,
 	}
 	if ip != "" && token.CreatorIP != "" && ip == token.CreatorIP {
 		return "", "", false, ErrSelfRedeem
+	}
+	// 强度策略放在 SELF_REDEEM 之后：创建者同 IP 兑换优先按盗用信号拒绝
+	//（HTTP 层据此留痕），弱密码不是这次请求的主要问题（契约 12.6）。
+	// token.Username 对 invite/reset 都是目标账号的用户名，用于「不得与
+	// 用户名相同」的比较。
+	if err := ValidateNewPassword(newPassword, token.Username); err != nil {
+		return "", "", false, err
 	}
 	hash, err := HashPassword(newPassword)
 	if err != nil {

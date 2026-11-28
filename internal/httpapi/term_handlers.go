@@ -6,6 +6,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -42,10 +43,12 @@ const asciicastContentType = "application/x-asciicast"
 // Origin→Cookie→业务→子协议校验由 handler 自行完成（契约 6.4 写死顺序，
 // 不复用 GET 不覆盖的 originCheck，也不让 requireAuth 抢在 Origin 之前）。
 func (d *Deps) RegisterTermRoutes(protected, api *gin.RouterGroup) {
-	// 00012：JIT grant 申请（source=terminal，由他人批准后单次消费）。
+	// 00012：JIT grant 申请（source=terminal，他人批准后永久可用，00017）。
 	d.guard(protected, http.MethodPost, "/term/grants", authz.PermTerminal, d.handleCreateTermGrant)
-	// 第 2 轮走查（low）：发起人可见的「已批准、待消费」授权列表（只返回本人）。
+	// 第 2 轮走查（low）：发起人可见的有效授权列表（只返回本人）。
 	d.guard(protected, http.MethodGet, "/term/grants", authz.PermTerminal, d.handleListTermGrants)
+	// 00017：管理员撤销一条授权（user:write），写 terminal.grant_revoked。
+	d.guard(protected, http.MethodDelete, "/term/grants/:id", authz.PermUsersWrite, d.handleRevokeTermGrant)
 	d.guard(protected, http.MethodPost, "/term/sessions", authz.PermTerminal, d.handleCreateTermSession)
 	// 列表/录制对 auditor 跨用户只读（audit:read），owner 只看自己。
 	d.guardAny(protected, http.MethodGet, "/term/sessions", []authz.Permission{authz.PermTerminal, authz.PermAudit}, d.handleListTermSessions)
@@ -61,8 +64,8 @@ func (d *Deps) RegisterTermRoutes(protected, api *gin.RouterGroup) {
 
 type termSessionCreateRequest struct {
 	ServerID string `json:"server_id"`
-	// GrantID 是已批准、未消费的 source=terminal/grant_kind=term 审批 id
-	//（00012：交互会话必须叠加他人批准的单次 grant）。
+	// GrantID 兼容旧前端（00012）：00017 起不再要求携带，带了也只在服务端
+	// 作为查找目标（归属校验不变），不再「消费」。
 	GrantID string `json:"grant_id"`
 	Cols    *int   `json:"cols"`
 	Rows    *int   `json:"rows"`
@@ -114,8 +117,7 @@ func (d *Deps) handleCreateTermSession(c *gin.Context) {
 			"telnet access has no terminal support")
 		return
 	}
-	// 认证方式能力先于 grant 消费判定：WinRM 无 PTY，请求本身不被支持，
-	// 不应白白烧掉一次已批准的 grant。
+	// 认证方式能力先于授权判定：WinRM 无 PTY，请求本身不被支持。
 	if server.AuthMethod == store.AuthMethodPasswordNTLM ||
 		server.AuthMethod == store.AuthMethodPasswordBasic {
 		writeAPIError(c, http.StatusBadRequest, apierr.TermUnsupported,
@@ -127,52 +129,105 @@ func (d *Deps) handleCreateTermSession(c *gin.Context) {
 		return
 	}
 	// 契约 12.3 第 11 条：仅一个启用管理员/审批者时处于降级模式，不得开
-	// 终端（fail-closed，连 grant 都不消费）。
+	// 终端（fail-closed）。
 	if !d.requireSecondApprover(c, authz.PermTerminal, "terminal.session") {
 		return
 	}
-	// 00012：交互会话必须叠加他人批准的单次 grant（职责分离）。
+	// 00012/00017：交互会话必须叠加他人批准的有效 grant（职责分离）。
 	//
-	// 第 4 轮走查 medium：先做「同服务器已有活动会话」预检，再消费 grant。
-	// 此前消费在 Open 前完成，已有活动会话时 409 会烧掉一次刚批准的授权，
-	// 运维必须重新找审批人。预检只消除常见路径；Open 仍可能因并发/上限
-	// 失败，此时回滚 consumed_at（releaseTerminalGrant）保留可重试。
+	// 授权查找先于「同服务器已有活动会话」预检：没有有效授权的用户先得到
+	// 403 TERMINAL_APPROVAL_REQUIRED，不泄露占用者是谁（预检的 409 冲突体
+	// 带 holder_display_name，属于服务器占用信息）；00017 起授权不因 409
+	// 损失，预检只为避免无谓的建行尝试。Open 内部仍会复查并发/上限，失败
+	// 时不产生副作用（无脏会话行、授权保持可用）。
+	grant, ok := d.lookupTerminalGrant(c, req.GrantID, server.ID, "term")
+	if !ok {
+		return
+	}
 	if active, cerr := d.Store.TerminalSessions().CountActiveByServer(c.Request.Context(), server.ID); cerr != nil {
 		d.logHandlerError(c, "term session precheck failed", cerr)
 		writeError(c, apierr.Internal, "internal server error")
 		return
 	} else if active > 0 {
-		writeAPIError(c, http.StatusConflict, apierr.TermSessionExists, "server already has an active session")
-		return
-	}
-	grant, ok := d.consumeTerminalGrant(c, req.GrantID, server.ID, "term")
-	if !ok {
+		// 冲突体带占用者显示名（openapi error.details.holder_display_name）：
+		// 自己占用自己残留会话时可据此区分，他人占用时提示「谁在用」。
+		// 只暴露显示名，不暴露占用者的 id/邮箱等其它字段。
+		d.writeSessionConflict(c, apierr.TermSessionExists,
+			"server already has an active session", d.termSessionHolder(c.Request.Context(), server.ID))
 		return
 	}
 
 	// 契约 12.3 第 13 条：记录发起会话的 auth session，logout 时精确关闭。
-	// grant.ID 同时落到会话行：WS 升级后 SSH 拨号失败时据此回滚本次消费
-	//（第 10 轮走查 medium，契约 12.3 第 12 条）。
+	// grant.ID 同时落到会话行（审计：本次连接依据哪条授权）。
 	session, err := d.Term.OpenForAuthSession(c.Request.Context(), server, user.ID,
 		c.GetString("auth_session_id"), grant.ID, cols, rows)
 	if err != nil {
-		d.releaseTerminalGrant(c, grant, "term")
+		// 00017：授权未被消费，Open 失败无需回滚；termx 建行失败不落行、
+		// 建行成功即返回，此路径不留脏行。
 		d.writeTermOpenError(c, err)
 		return
 	}
+	// 消费审计在会话行成功建立之后写（detail 带 session_id）：授权查找
+	// 成功不代表会话建立（可能 429/409），每条 terminal.grant_consumed 都
+	// 必须有对应 session.start。
+	d.auditGrantConsumed(c, grant, "term", session.ID)
 	c.JSON(http.StatusCreated, gin.H{
 		"session": session,
 		"ws_url":  "/api/term/sessions/" + session.ID + "/ws",
 	})
 }
 
-// writeTermOpenError 映射 termx.Open 的哨兵错误（契约 9.6）。
+// termSessionHolder 查同服务器活动会话的占用者显示名（409 冲突体用）。
+// 不带 filter.UserID——占用检测是系统内部检查而非跨用户读取；只取
+// display_name（为空回退 username），不暴露占用者其它字段。查不到
+// （会话恰被关闭/用户行缺失）返回空串，冲突体省略该字段。
+func (d *Deps) termSessionHolder(ctx context.Context, serverID string) string {
+	rows, err := d.Store.TerminalSessions().List(ctx, store.InteractiveSessionFilter{
+		Status: store.SessionActive, ServerID: serverID, Limit: 1,
+	})
+	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	return d.userDisplayName(ctx, rows[0].UserID)
+}
+
+// userDisplayName 返回用户的展示名（display_name 优先，空则回退 username）。
+func (d *Deps) userDisplayName(ctx context.Context, userID string) string {
+	u, err := d.Store.Users().ByID(ctx, userID)
+	if err != nil {
+		return ""
+	}
+	if u.DisplayName != "" {
+		return u.DisplayName
+	}
+	return u.Username
+}
+
+// writeSessionConflict 写 409 会话冲突；holder 非空时错误体
+// error.details.holder_display_name 携带占用者显示名（openapi）。
+func (d *Deps) writeSessionConflict(c *gin.Context, code, message, holder string) {
+	e := apierr.New(code, message)
+	if holder != "" {
+		e.Details = map[string]any{"holder_display_name": holder}
+	}
+	apierr.Write(c, e)
+}
+
+// writeTermOpenError 映射 termx.Open 的哨兵错误（契约 9.6）。ErrSessionExists
+// 的 409 与预检路径同形态：错误体 details.holder_display_name 带占用者
+// 显示名（termx.ExistsError 携带 server_id；老式裸哨兵无 id 时省略该字段）。
 func (d *Deps) writeTermOpenError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, termx.ErrUnsupported):
 		writeAPIError(c, http.StatusBadRequest, apierr.TermUnsupported, "auth method has no pty support")
 	case errors.Is(err, termx.ErrSessionExists):
-		writeAPIError(c, http.StatusConflict, apierr.TermSessionExists, "server already has an active session")
+		holder := ""
+		var exists *termx.ExistsError
+		if errors.As(err, &exists) && exists.ServerID != "" {
+			holder = d.termSessionHolder(c.Request.Context(), exists.ServerID)
+		}
+		d.writeSessionConflict(c, apierr.TermSessionExists,
+			"server already has an active session", holder)
 	case errors.Is(err, termx.ErrSessionLimit):
 		writeAPIError(c, http.StatusTooManyRequests, apierr.TermSessionLimit, "terminal session limit reached")
 	case errors.Is(err, termx.ErrNoPTYSupport), errors.Is(err, termx.ErrShuttingDown):
@@ -192,6 +247,19 @@ func (d *Deps) handleListTermSessions(c *gin.Context) {
 		return
 	}
 	filter := store.InteractiveSessionFilter{Limit: limit}
+	// 契约 12.3 第 4 条：非 audit:read 强制只看自己的会话。归属条件经
+	// filter.UserID 下沉到 SQL（LIMIT 之前），Go 侧不再二次过滤——否则
+	// 他人会话占满 limit 窗口时本人列表为空（同会话目录 12.3 第 3 条）。
+	// 用户身份取不到时失败关闭（拒绝而不是空值=不过滤，防止返回全部
+	// 用户的会话）。
+	if !authz.Allowed(c, authz.PermAudit) {
+		user, ok := userFromContext(c)
+		if !ok {
+			writeError(c, apierr.AuthRequired, "authentication required")
+			return
+		}
+		filter.UserID = user.ID
+	}
 	if raw := c.Query("status"); raw != "" {
 		status := store.InteractiveSessionStatus(raw)
 		if status != store.SessionActive && status != store.SessionClosed {
@@ -211,17 +279,6 @@ func (d *Deps) handleListTermSessions(c *gin.Context) {
 	if err != nil {
 		d.handleStoreError(c, err, apierr.TermSessionNotFound)
 		return
-	}
-	// 契约 12.3 第 4 条：非 audit:read 强制只看自己的会话。
-	if !authz.Allowed(c, authz.PermAudit) {
-		me := c.GetString("user_id")
-		own := make([]store.TerminalSession, 0, len(items))
-		for _, it := range items {
-			if it.UserID == me {
-				own = append(own, it)
-			}
-		}
-		items = own
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -252,22 +309,29 @@ func (d *Deps) handleListTermRecordings(c *gin.Context) {
 		return
 	}
 	// 有录制文件的已结束会话（openapi：status=closed 且 recording_file 非空）。
-	items, err := d.Store.TerminalSessions().List(c.Request.Context(), store.InteractiveSessionFilter{
+	// 契约 12.3 第 4 条：非 audit:read 的归属过滤下沉到 SQL（filter.UserID），
+	// Go 侧不再按 user_id 二次过滤。身份取不到时失败关闭（拒绝而不是
+	// 空值=不过滤）。
+	filter := store.InteractiveSessionFilter{
 		Status: store.SessionClosed,
 		Limit:  limit,
-	})
+	}
+	if !authz.Allowed(c, authz.PermAudit) {
+		user, ok := userFromContext(c)
+		if !ok {
+			writeError(c, apierr.AuthRequired, "authentication required")
+			return
+		}
+		filter.UserID = user.ID
+	}
+	items, err := d.Store.TerminalSessions().List(c.Request.Context(), filter)
 	if err != nil {
 		d.handleStoreError(c, err, apierr.TermSessionNotFound)
 		return
 	}
-	auditor := authz.Allowed(c, authz.PermAudit)
-	me := c.GetString("user_id")
 	out := make([]termRecordingItem, 0, len(items))
 	for _, s := range items {
 		if !s.HasRecording {
-			continue
-		}
-		if !auditor && s.UserID != me {
 			continue
 		}
 		out = append(out, termRecordingItem{
@@ -483,9 +547,8 @@ func (d *Deps) handleTermSessionWS(c *gin.Context) {
 	if err := d.Term.AttachForAuthSession(conn, session.ID, user.ID, authSession.ID, requestIDOf(c), d.requestIP(c), target); err != nil {
 		if errors.Is(err, termx.ErrConnectFailed) {
 			// 拨号失败：manager 已写 error/closed 帧、把会话行收尾为 error
-			// 并关闭连接。此处只回滚创建会话时消费的 grant，授权保留可重试
-			//（契约 12.3 第 12 条）。
-			d.releaseTerminalGrantByID(c, session.GrantID, user.ID, "term")
+			// 并关闭连接。00017 起授权不因失败尝试被消费，无需回滚；error
+			// 行不占活动会话计数，重试不受影响。
 			return
 		}
 		// 升级已完成的失败：错误帧 + closed 帧（契约 6.4 生命周期）。

@@ -1,8 +1,9 @@
 // runner_batch.go 实现五期 M3 的 batch_execute AI 工具（契约 7.1/7.2/
 // 2.10 约定 5）：对话是批量操作的主入口——「重启所有 web 服务器」→ 模型
-// 调本工具 → batchx 逐台分类（safe+auto_exec 直跑、其余逐台 source=batch
-// 审批）→ 本工具立即返回分派概要，不在 chat 流内等待审批（用户在 /batch
-// 页或审批列表逐台 decide；进度走 GET /api/batch/jobs/:id 轮询）。
+// 调本工具 → batchx 逐台分类（safe 只读按门限判定直跑、其余逐台
+// source=batch 审批）→ 本工具立即返回分派概要，不在 chat 流内等待审批
+// （用户在 /batch 页或审批列表逐台 decide；进度走 GET /api/batch/jobs/:id
+// 轮询）。
 //
 // agent 不 import batchx（契约 2.3 依赖表）：经 BatchDispatcher 接口由
 // main 组装时注入（同 SetNetCLIExecutor 模式；G37 fake batchx 即实现此接口）。

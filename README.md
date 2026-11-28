@@ -107,28 +107,29 @@ go run ./cmd/aiops
 pnpm -C web dev
 ```
 
-打开 http://localhost:5173 ，登录页填用户名与密码；首次部署用 `admin` + `ADMIN_PASSWORD`。后续账号由管理员在 `/users` 创建邀请，不能共用 `admin`。
+打开 http://localhost:5173 ，登录页填用户名与密码；首次部署用 `admin` + `ADMIN_PASSWORD`。后续账号由管理员创建，不能共用 `admin`，两种方式：配置了 SMTP 时在 `/users` 页邀请（受邀者邮件里打开链接自设密码）；未配置 SMTP 时在主机上执行 `aiops user invite` 离线建号（一次性邀请链接打印到终端，带外转交）。
 
-未设置 `ADMIN_PASSWORD` 时，首次启动会生成 24 字符随机密码并**只在日志里打印一次**。之后再启动会忽略该变量，不会重置密码。密码可在顶栏头像下拉「修改密码」中自助修改（改密后全部会话失效）。
+`ADMIN_PASSWORD` 须满足强度策略（≥12 字符、含字母和数字、不等于用户名、不在常见弱口令表）。未设置或强度不足时，首次启动会告警并改用 24 字符随机密码**只在日志里打印一次**。之后再启动会忽略该变量，不会重置密码。密码可在顶栏头像下拉「修改密码」中自助修改（改密后全部会话失效）。
 
-可承担审批职责的启用账号（`admin` + `approver`）不足 2 个时进入单管理员降级模式：**不能执行 `needs_approval` 命令、不能开终端/RDP、不能放宽审批策略**。请先用独立通道创建第二个可审批账号（`admin` 或 `approver`）；「1 个 admin + 1 个 approver」是合规部署，不会降级。
+可承担审批职责的启用账号（`admin` + `approver`）不足 2 个时进入单管理员降级模式：**不能执行 `needs_approval` 命令、不能开终端/RDP、不能放宽审批策略**。解除方式是创建第二个可审批账号（`admin` 或 `approver`，网页邀请或 `aiops user invite` 均可）；`aiops admin reset` 只换密码，不能解除降级。「1 个 admin + 1 个 approver」是合规部署，不会降级。
 
 ### 主要环境变量
 
-多用户 RBAC 下，邀请与密码重置 token 只能经独立 SMTP 通道投递（API 永不返回 token）。未配置 SMTP 时管理员仍可登录，但无法创建第二个账号；请在生产环境设置上述 `AIOPS_SMTP_*`。
+多用户 RBAC 下，网页邀请与密码重置链接经独立 SMTP 通道投递（API 永不返回 token）。SMTP 是可选的：未配置时 `/users` 建号与邮件重置返回 503，但可用主机侧 `aiops user invite` 建号、`aiops admin reset` 重置密码。有条件时仍建议配置 `AIOPS_SMTP_*`，免得每次建号都登录主机。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `AIOPS_DATABASE_URL` | 无（**必填**） | PostgreSQL DSN，日志中密码脱敏 |
 | `AIOPS_MASTER_KEY` | 空 | 32 字节主密钥的 base64；留空则用 `data/master.key` |
 | `AIOPS_DATA_DIR` | `./data` | `master.key` 所在目录 |
-| `ADMIN_PASSWORD` | 空 | 仅首次创建 `admin` 时使用 |
+| `ADMIN_PASSWORD` | 空 | 仅首次创建 `admin` 时使用；须 ≥12 字符、含字母和数字、不等于用户名、不在弱口令表，不满足时首次启动告警并改用随机密码（打印一次） |
 | `AIOPS_ALLOWED_ORIGINS` | `localhost:5173,8080` | 写请求 Origin 精确匹配列表，逗号分隔 |
-| `AIOPS_PUBLIC_ORIGIN` | 空 | **HTTPS 部署必须设置**，否则 Cookie 不带 Secure |
+| `AIOPS_PUBLIC_ORIGIN` | 空 | 邀请/重置链接与 Secure Cookie 的基础地址；**HTTPS 部署必须设置**，否则 Cookie 不带 Secure；未设置时邀请/重置链接是相对路径（不可用） |
 | `AIOPS_WEB_DIR` | `./web/dist` | 生产静态文件目录；设空串则只提供 API |
 | `AIOPS_GUACD_ADDR` | 空 | guacd 地址；**空 = RDP 功能禁用**（其余功能不受影响） |
 | `AIOPS_LOG_LEVEL` | `info` | `debug/info/warn/error` |
-| `AIOPS_SMTP_HOST` | 空 | invite/reset token 投递的 SMTP 主机；**空 = 无法创建用户/重置密码（503 DELIVERY_UNAVAILABLE）** |
+| `AIOPS_APPROVAL_TTL` | `120s` | 命令类审批（对话/控制台）的等待窗口；策略放宽与批量审批取 max(本值, 30 分钟)；到时未决置 `expired`，可拒绝后重发 |
+| `AIOPS_SMTP_HOST` | 空 | invite/reset 链接投递的 SMTP 主机；**空 = 网页建号与邮件重置不可用（503 DELIVERY_UNAVAILABLE）**，改用 `aiops user invite` / `aiops admin reset` |
 | `AIOPS_SMTP_PORT` | `587` | SMTP 端口；配合 `AIOPS_SMTP_USE_TLS` 决定 TLS 方式（见下） |
 | `AIOPS_SMTP_USERNAME` / `AIOPS_SMTP_PASSWORD` | 空 | SMTP 认证（可选；有用户名时使用 PLAIN） |
 | `AIOPS_SMTP_FROM` | 同用户名 | 发件人地址 |
@@ -154,27 +155,30 @@ ADMIN_PASSWORD=<密码> make seed CHAT=1  # 可选：附带一条演示消息
 
 ```bash
 export ADMIN_PASSWORD='生产环境强密码'
-# 可选但强烈建议：配置 SMTP 后管理员才能创建第二个账号（否则审批永远
-# 卡在待处理）。未配置时 compose 仍能起来，但 POST /api/users 返回 503。
+# 从浏览器实际访问的地址访问时必须与之一致（默认值只适合本机访问）。
+export AIOPS_ALLOWED_ORIGINS='https://opsmind.example.com'
+export AIOPS_PUBLIC_ORIGIN='https://opsmind.example.com'
+# 可选：配置后可在网页上建号、邮件投递邀请与密码重置链接；未配置时改用
+# 主机侧 aiops user invite / aiops admin reset，compose 仍能正常起来。
 export AIOPS_SMTP_HOST='smtp.example.com'
 export AIOPS_SMTP_PORT=587            # 465 自动改用 implicit TLS
 export AIOPS_SMTP_USERNAME='ops@example.com'
 export AIOPS_SMTP_PASSWORD='...'
 export AIOPS_SMTP_FROM='ops@example.com'
-# 可选：首次启动直接创建 approver 邀请，跳过手建第二个账号。
+# 可选（需先配 SMTP）：首次启动直接创建 approver 邀请，跳过手建第二个账号。
 export AIOPS_BOOTSTRAP_APPROVER_EMAIL='approver@example.com'
 docker compose up -d --build
 docker compose logs -f app      # 确认 tls_mode=starttls 且无 smtp 投递告警
 curl http://127.0.0.1:18081/healthz   # 应返回 200 与 {"status":"ok",...}
 ```
 
-- 部署后**先验证 SMTP**：用管理员登录 → 「用户」页创建一个审批者；返回 201 且目标邮箱收到邀请即通道正常，返回 503 `DELIVERY_UNAVAILABLE` 则按启动日志的 `tls_mode` 核对端口/模式（587=STARTTLS、465=implicit）。
-- `AIOPS_SMTP_*` 与 `AIOPS_BOOTSTRAP_APPROVER_EMAIL` 已由 `docker-compose.yml` 透传；也可把 `.env.example` 复制为 `.env` 后由 compose 读取。
+- 配置了 SMTP 时，部署后**先验证投递**：用管理员登录 → 「用户」页创建一个审批者；返回 201 且目标邮箱收到邀请即通道正常，返回 503 `DELIVERY_UNAVAILABLE` 则按启动日志的 `tls_mode` 核对端口/模式（587=STARTTLS、465=implicit）。
+- `AIOPS_SMTP_*`、`AIOPS_BOOTSTRAP_APPROVER_EMAIL`、`AIOPS_APPROVAL_TTL`、`AIOPS_ALLOWED_ORIGINS` 与 `AIOPS_PUBLIC_ORIGIN` 已由 `docker-compose.yml` 透传；也可把 `.env.example` 复制为 `.env` 后由 compose 读取。
 
 - 镜像多阶段构建（前端 `pnpm build` + Go 静态二进制 `CGO_ENABLED=0`），运行镜像 `distroless/static`，约 56MB。
 - `aiops-data` 卷挂载到 `/app/data` 保存 `master.key`。**必须备份该卷或改用 `AIOPS_MASTER_KEY`**，否则凭据无法解密。
 - 启动时自动执行 goose 迁移，失败即退出。
-- app 默认发布在 `127.0.0.1:18081`。对外服务时把 `AIOPS_ALLOWED_ORIGINS` 与 `AIOPS_PUBLIC_ORIGIN` 改成浏览器实际访问的地址。
+- compose 把 app 发布在宿主机 `18081` 端口，绑定 `0.0.0.0`（局域网可访问）。如需仅本机访问，把 `docker-compose.yml` 里的端口映射改成 `127.0.0.1:18081:8080`。对外服务时把 `AIOPS_ALLOWED_ORIGINS` 与 `AIOPS_PUBLIC_ORIGIN` 改成浏览器实际访问的地址。
 - guacd 边车仅 RDP 需要，可整体移除。
 
 ### 外部 PostgreSQL
@@ -204,6 +208,18 @@ docker run -d --name aiops \
 - `/api/chat`（SSE）：`proxy_buffering off; proxy_cache off; gzip off;`，`proxy_http_version 1.1;` + `proxy_set_header Connection "";`，读写超时 ≥ 31 分钟。
 - `/api/term/sessions/{id}/ws` 与 `/api/rdp/sessions/{id}/ws`（WebSocket）：必须透传 `Upgrade` / `Connection` 头，读写超时 ≥ 1900s。
 - 不要改写 `Origin`（应用按允许列表精确校验）；仅在代理与本机同机时才设 `AIOPS_TRUST_PROXY=true`。
+- 透传真实客户端 IP（`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` + `AIOPS_TRUST_PROXY=true`）。不透传时所有用户共享代理 IP：登录限流会集体误伤，受邀者兑换邀请也会被「创建者同 IP」拒绝整体拦下。
+- 设置 `AIOPS_PUBLIC_ORIGIN` 为浏览器实际访问的地址（如 `https://opsmind.example.com`）：邀请与密码重置链接以它为基础拼出，未设置时是相对路径、受邀者无法直接打开。
+
+### 从备份恢复数据库之后
+
+回退会把恢复点之后的收敛（吊销的会话、停用的账号、作废的令牌）一并回退，恢复后按顺序核对：
+
+1. 在主机上执行 `aiops sessions revoke-all --reason <r> --confirm` 删除全部登录会话（写审计），全部用户需重新登录；
+2. 核对账号启停状态：恢复前已停用的账号会随库回退重新启用，其原密码仍然有效，需重新停用；
+3. 作废未使用的邀请与重置令牌：待邀请账号用 `aiops user invite` 重新签发即可作废旧链接；
+4. 确认 `AIOPS_MASTER_KEY` 或 `data/master.key` 与写入备份时一致，否则已保存凭据无法解密；
+5. 在审计页校验哈希链，确认恢复点前后的审计连续。
 
 ## 安全模型
 
@@ -222,26 +238,28 @@ docker run -d --name aiops \
 
 - **路由覆盖**：`internal/httpapi/authz_guards.go` 的权限守卫表（`routeRules`，契约 12.4 称 `routeGuards`）是唯一事实来源；`TestRoutePermissions` 遍历 `gin.Engine.Routes()`，断言每条非静态 `/api` 路由恰好有一条 guard（`authenticated`、单权限或「权限+实例规则」），未列出路由测试/启动失败；`NoRoute` 对 `/api/*` 返回 404。
 - **鉴权与会话**：`AuthenticateSession` 返回 user 与 auth session；`SessionStore.Get` 供 WS 每 30 秒复检；`requireAuth` 注入 `user/user_id/auth_session_id`。邀请未接受（`status=invited`）或停用（`status=disabled`）登录 401，停用用户的存量会话在下一次 `Authenticate` 时 401。`must_change_password=` 为真时 REST、WS、pprof 共用同一道门，除 `me`/`logout`/`change-password` 外全部 403 `PASSWORD_CHANGE_REQUIRED`。
-- **用户管理**：`/users` 仅管理员可见。创建用户只签发一次性邀请 token（SMTP 独立通道，API 永不返回 token）；管理员永不设置或知道他人密码；改角色、停用、重置、吊销会话会立即吊销目标全部 auth session、关闭 live 终端/RDP，并在同一事务内作废该账号的待处理审批、awaiting_approval 工具调用、已批准未消费的终端授权与批量审批台（账号重新启用后旧审批不能再被批准）。投递失败时创建/重置整体回滚（不产生占用用户名的僵尸账号、不误踢人下线）。最后管理员与自我操作由服务端 409 `LAST_ADMIN` / `SELF_OPERATION` 守卫。
+- **用户管理**：`/users` 仅管理员可见。创建用户只签发一次性邀请 token（SMTP 独立通道投递，API 永不返回 token；无 SMTP 的部署用主机侧 `aiops user invite`）；管理员永不设置或知道他人密码；改角色、停用、重置、吊销会话（运维工程师/审计员改邮箱同口径）会立即吊销目标全部 auth session、关闭 live 终端/RDP，并在同一事务内作废该账号的待处理审批、awaiting_approval 工具调用、已批准未撤销的终端授权与批量审批台（账号重新启用后旧审批不能再被批准）。投递失败时创建/重置整体回滚（不产生占用用户名的僵尸账号、不误踢人下线）。最后管理员与自我操作由服务端 409 `LAST_ADMIN` / `SELF_OPERATION` 守卫。
 - **登出**：`POST /api/auth/logout` 删除 auth session 后按该 session 关闭终端/RDP WebSocket 与 SSE 流（登出后既有 shell 立即断开）；停用/降级/吊销会话则按用户关闭全部交互连接。
 - **审批**：`requested_by == decided_by` 返回 403 `APPROVAL_SELF_DECISION`；审批决定只接受 `decision` 与 `note`，不接受 `edited_command`。历史 pending 改写行迁移时置 `expired`；需要改命令时先拒绝再重新发起。
-- **单管理员**：可承担审批职责的启用账号（`admin` + `approver`，`CountEnabledApprovers`）≤ 1 时进入降级模式——审批批准、终端/RDP 授权与会话、policy 放宽全部 409 `NO_SECOND_APPROVER`，启动时写 `rbac_single_admin_warning` 审计。判定只看「可审批账号」而不是「管理员人数」：1 个 admin + 1 个 approver、或 1 个 approver + 若干 operator 都是正常/需预警的两种不同部署，前者不降级、后者降级。恢复只提供主机侧、受文件系统权限保护的一次性 CLI（强审计、单次、需 `reason`/`confirm`），不提供 HTTP break-glass：
-  - `aiops admin reset --user <name> --reason <r> --confirm`：置 `must_change_password=true`、吊销全部会话、作废待处理授权、写 `admin.offline_reset`；
-  - `aiops break-glass --action approve --approval-id <id> --reason <r> --confirm`：单次批准一条 pending 审批、置 `break_glass=true`、写 `admin.break_glass`；
+- **单管理员**：可承担审批职责的启用账号（`admin` + `approver`，`CountEnabledApprovers`）≤ 1 时进入降级模式——审批批准、终端/RDP 授权与会话、policy 放宽全部 409 `NO_SECOND_APPROVER`，启动时写 `rbac_single_admin_warning` 审计。判定只看「可审批账号」而不是「管理员人数」：1 个 admin + 1 个 approver、或 1 个 approver + 若干 operator 都是正常/需预警的两种不同部署，前者不降级、后者降级。**解除降级只有一个办法**：创建第二个可审批账号（网页邀请或 `aiops user invite`）；`aiops admin reset` 只换密码、不解除降级。忘记密码等恢复走主机侧、受文件系统权限保护的 CLI（强审计、需 `reason`/`confirm`），不提供 HTTP break-glass：
+  - `aiops admin reset --user <name> --reason <r> --confirm`：生成新的强随机密码（仅打印一次）替换旧哈希、置 `must_change_password=true`、吊销全部会话、作废待处理授权、写 `admin.offline_reset`；已停用或仍在等待邀请的账号会被拒绝；
+  - `aiops break-glass --action approve --approval-id <id> --reason <r> --confirm`：单次批准一条 **对话来源（chat）** 的 pending 审批、置 `break_glass=true`、写 `admin.break_glass`；控制台/批量/策略放宽/终端授权来源会拒绝，请走网页审批；
+  - `aiops user invite --username <u> --email <a> --role <r> [--display-name <n>] [--ttl 30m] --reason <r> --confirm`：离线建号（不依赖 SMTP）：创建待激活账号并把一次性邀请链接打印到终端（默认 30 分钟有效，上限 24h），由管理员带外转交；
+  - `aiops sessions revoke-all --reason <r> --confirm`：删除全部登录会话并写审计（数据库从备份恢复后的会话收敛手段）；
   - `aiops audit anchor --out <file>`：以独立账号定期导出审计链头锚点（追加 JSON 行、0600、拒绝符号链接）。
 
 **凭据加密**：AES-256-GCM，12 字节随机 nonce，AAD 固定 `aiops:v1`。加密 SSH 密码/私钥/私钥口令、数据库密码、模型 API Key。API 响应只返回 `has_password` / `api_key_masked` 之类的布尔或掩码，永不返回明文或密文；解密只在执行前一刻发生在内存中。
 
 **主密钥丢失 = 所有已保存凭据不可恢复**，且 v1 不支持轮换。请把 `master.key` 或 `AIOPS_MASTER_KEY` 单独备份。
 
-**认证**：多用户登录，bcrypt cost 12；会话 token 32 字节、库存 SHA-256、绝对有效期 24h；Cookie `HttpOnly` + `SameSite=Lax`；登录按 IP 令牌桶限流（约 5 次/分钟）；所有非 GET 请求校验 `Origin`；邀请未接受/停用账号登录 401，停用后存量会话 401；SSH 主机密钥 TOFU，指纹不匹配拒绝执行并写高危审计。
+**认证**：多用户登录，bcrypt cost 12；会话 token 32 字节、库存 SHA-256、绝对有效期 24h；Cookie `HttpOnly` + `SameSite=Lax`；登录按 IP 令牌桶限流（约 5 次/分钟）；所有非 GET 请求校验 `Origin`；邀请未接受/停用账号登录 401，停用后存量会话 401；SSH 主机密钥 TOFU，指纹不匹配拒绝执行并写高危审计。设置新密码（邀请兑换、重置兑换、自助改密）须 ≥12 字符、同时含字母和数字、不等于用户名、不在常见弱口令表；受邀者从与邀请创建者相同的 IP 登录会写告警审计（只告警不阻断）。
 
 **命令风险分级是失败关闭的**：命中禁止规则直接 `forbidden`，无法证明安全则至少 `needs_approval`。
 
 | 级别 | 示例 |
 |---|---|
 | `forbidden` | `rm -rf /`、`mkfs*`、`dd of=/dev/sd*`、`shutdown/reboot`、`systemctl stop sshd`、`curl\|sh`、fork bomb、`iptables -F`、清空日志/历史 |
-| `needs_approval` | 其余 `rm -r/-f`、`systemctl start/stop/restart`、包管理、`chmod/chown`、网络配置、`mount`、账号变更、`crontab`、写系统目录、未知命令 |
+| `needs_approval` | 其余 `rm -r/-f`、`systemctl start/stop/restart`、包管理、`chmod/chown`、网络配置、`mount`、账号变更、`crontab`、写系统目录、读取敏感文件（密码哈希、私钥、云凭据、shell 历史等）、未知命令 |
 | `safe` | `ls/cat/grep/ps/df/free/ss` 等只读命令、`systemctl status`、`journalctl`、`docker ps/logs/inspect`、全 safe 的只读管道 |
 
 按目标类型分册：Linux、Windows（PowerShell 语义，规则 ID `WIN_*`）、网络设备（五厂商，`NET_*_` 前缀）、容器（`CONTAINER_*`）。各分册互不混用，未命中一律走默认审批。
@@ -339,7 +357,7 @@ pnpm -C web test:e2e
 
 ## 已知限制
 
-1. **RBAC 边界**：角色固定四类（`admin` / `operator` / `approver` / `auditor`），每用户恰一个角色；不做自定义角色、多角色/角色继承，也不按 server/database 实例授权（仅会话、终端/RDP 录制、batch/diagnosis/inspection 的 owner 规则）。不做 SSO/OIDC/LDAP/MFA/邮件之外的独立身份证明：密码认证 + 管理员创建账号无法在密码学上证明两个账号由两个独立自然人控制；本设计用独立通道投递 invite/reset token、创建者 IP 兑换拒绝、同 IP 告警降低红队第 3 条风险，但不把它宣传为强 SoD，需要强双人时上 SSO/MFA。单管理员部署默认降级：不能执行 `needs_approval`、不能开终端/RDP、不能放宽 policy；只提供主机文件系统权限保护的一次性 break-glass CLI（强审计、单次、需 `reason`/`confirm`），不提供 HTTP break-glass。不做审批时命令改写：改写会让审批者成为动作作者；历史 pending 改写行迁移时直接 `expired`，新请求不允许 `edited_command`，需要改命令先 deny 再重发。
+1. **RBAC 边界**：角色固定四类（`admin` / `operator` / `approver` / `auditor`），每用户恰一个角色；不做自定义角色、多角色/角色继承，也不按 server/database 实例授权（仅会话、终端/RDP 录制、batch/diagnosis/inspection 的 owner 规则）。本产品不做 SSO/OIDC/LDAP/MFA，密码认证 + 管理员创建账号无法在密码学上证明两个账号由两个独立自然人控制；独立通道投递 invite/reset token、创建者 IP 兑换拒绝、同 IP 登录告警只是降低风险的辅助手段，**审批不应被当作强双人控制**。也不等同等级保护的「三员分立」：管理员同时是系统管理员、账号的授予者与审计的读取者，审计保证仅为「独立的审计员角色 + 只追加的审计日志」。管理员与审批者账号的邮箱一经激活不可修改（邮箱是密码重置链接的投递目标）；运维工程师与审计员的邮箱可由管理员修改，修改会吊销对方全部会话并作废其待处理审批。终端/RDP 授权为「他人批准一次后长期有效，管理员可随时撤销，撤销立即断开该授权建立的会话」，申请时必须填写理由。单管理员部署默认降级：不能执行 `needs_approval`、不能开终端/RDP、不能放宽 policy；解除方式是创建第二个可审批账号，`aiops admin reset` 不能解除降级；恢复类操作只提供主机文件系统权限保护的 CLI（强审计、需 `reason`/`confirm`），其中 break-glass 仅对话来源审批可用，不提供 HTTP break-glass。不做审批时命令改写：改写会让审批者成为动作作者；历史 pending 改写行迁移时直接 `expired`，新请求不允许 `edited_command`，需要改命令先 deny 再重发。
 2. **只支持单实例**：SSE 占用表、审批等待者、审计 writer 都在进程内，不能水平扩容。
 3. **数据库只读**：外部数据库只有查询路径；需要写库只能通过 SSH 调数据库 CLI（受命令风险规则约束）。
 4. **主密钥不可轮换**：丢失后已保存凭据无法恢复。

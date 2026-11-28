@@ -383,7 +383,7 @@ export default function ServersPage() {
         canWriteAssets ? (
           <Popconfirm
             title="开启自动执行？"
-            description="模型将可直接执行被判定为安全的命令，不再逐条审批；风险命令仍需审批。"
+            description="只读命令除「全部审批」档外直接执行；开启后，会改动服务器的命令（包括启动容器）按当前审批门限自动执行，超出门限仍需审批。默认门限下保持关闭时，这类命令需逐条审批。"
             okText="开启"
             cancelText="取消"
             onConfirm={() => autoExecMutation.mutate({ server: record, enabled: true })}

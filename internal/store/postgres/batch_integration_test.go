@@ -202,7 +202,7 @@ func TestBatchResultsCarryEditedCommand(t *testing.T) {
 	decider, err := testDB.Users().ByUsername(ctx, "admin")
 	if err != nil {
 		decider, err = testDB.Users().Create(ctx, store.CreateUserParams{
-			Username: "admin", PasswordHash: "$2a$12$abcdefghijklmnopqrstuv",
+			Username: "admin", PasswordHash: "$2a$12$abcdefghijklmnopqrstuv", Role: store.RoleAdmin,
 		})
 		if err != nil {
 			t.Fatalf("seed decider: %v", err)

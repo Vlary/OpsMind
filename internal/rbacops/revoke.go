@@ -68,8 +68,9 @@ func (directSink) emit(ctx context.Context, st store.Store, ev audit.Event, now 
 //
 //   - 该用户全部 pending 审批 → expired（note=rbac:user_revoked），关联的
 //     awaiting_approval tool_call → expired/APPROVAL_CANCELLED；
-//   - 该用户已批准但未消费的 terminal grant → expired（re-enable 后旧批准
-//     不得再开会话）；
+//   - 该用户已批准且未撤销的 terminal grant → expired（00017 起授权批准后
+//     永久可用，账号收敛是仅有的系统失效路径之一；re-enable 后旧批准不得
+//     再开会话）；
 //   - 该用户创建的 batch job 中 awaiting_approval 的台 → cancelled 并重算
 //     job 状态；
 //   - 每个被作废的审批/授权各写一行审计（actor=system，detail 带
@@ -96,35 +97,55 @@ func revokePending(ctx context.Context, st store.Store, userID string, now time.
 		return nil
 	}
 	if revs := store.RevokeStoreOf(st); revs != nil {
-		expiredApprovals, err := revs.ExpirePendingByUser(ctx, userID, NoteUserRevoked, now)
-		if err != nil {
-			return err
+		// 收敛 UPDATE 单轮至多改 store.RevokeBatchSize 行（LIMIT 在修改数据
+		// 的 CTE 内，「改掉的行」与「返回的行」一致），因此按批循环直到
+		// 不足一批：任何一轮漏掉循环，超出的行虽然被改成 expired 却拿不到
+		// 审计，且下一轮已不匹配 WHERE、永远漏审（契约 12.3 第 19 条）。
+		// 全部轮次共用调用方的同一事务。
+		for {
+			expiredApprovals, err := revs.ExpirePendingByUser(ctx, userID, NoteUserRevoked, now)
+			if err != nil {
+				return err
+			}
+			// 按来源路由审计动作：终端/RDP 授权统一记 terminal.grant_expired
+			//（与批准侧的 terminal.grant_approved / 消费侧的
+			// terminal.grant_consumed 同一生命周期），其余审批记
+			// approval.expired。两类事件各自完整，不重复记账。
+			terminalPending, otherPending := splitTerminal(expiredApprovals)
+			if err := emitApprovalExpired(ctx, st, otherPending, NoteUserRevoked, now, sink); err != nil {
+				return err
+			}
+			if err := emitGrantExpired(ctx, st, terminalPending, NoteUserRevoked, now, sink); err != nil {
+				return err
+			}
+			if len(expiredApprovals) < store.RevokeBatchSize {
+				break
+			}
 		}
-		// 按来源路由审计动作：终端/RDP 授权统一记 terminal.grant_expired
-		//（与批准侧的 terminal.grant_approved / 消费侧的
-		// terminal.grant_consumed 同一生命周期），其余审批记
-		// approval.expired。两类事件各自完整，不重复记账。
-		terminalPending, otherPending := splitTerminal(expiredApprovals)
-		if err := emitApprovalExpired(ctx, st, otherPending, NoteUserRevoked, now, sink); err != nil {
-			return err
-		}
-		if err := emitGrantExpired(ctx, st, terminalPending, NoteUserRevoked, now, sink); err != nil {
-			return err
-		}
-		expiredGrants, err := revs.ExpireApprovedGrantsByUser(ctx, userID, NoteUserRevoked, now)
-		if err != nil {
-			return err
-		}
-		if err := emitGrantExpired(ctx, st, expiredGrants, NoteUserRevoked, now, sink); err != nil {
-			return err
+		for {
+			expiredGrants, err := revs.ExpireApprovedGrantsByUser(ctx, userID, NoteUserRevoked, now)
+			if err != nil {
+				return err
+			}
+			if err := emitGrantExpired(ctx, st, expiredGrants, NoteUserRevoked, now, sink); err != nil {
+				return err
+			}
+			if len(expiredGrants) < store.RevokeBatchSize {
+				break
+			}
 		}
 	} else if grants := store.GrantStoreOf(st); grants != nil {
-		expiredGrants, err := grants.ExpirePendingGrantsByUser(ctx, userID, now)
-		if err != nil {
-			return err
-		}
-		if err := emitGrantExpired(ctx, st, expiredGrants, NoteUserRevoked, now, sink); err != nil {
-			return err
+		for {
+			expiredGrants, err := grants.ExpirePendingGrantsByUser(ctx, userID, now)
+			if err != nil {
+				return err
+			}
+			if err := emitGrantExpired(ctx, st, expiredGrants, NoteUserRevoked, now, sink); err != nil {
+				return err
+			}
+			if len(expiredGrants) < store.RevokeBatchSize {
+				break
+			}
 		}
 	}
 	if batch := store.BatchRevokeOf(st); batch != nil {

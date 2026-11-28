@@ -90,6 +90,14 @@ func (t *memTerminalTable) List(_ context.Context, f store.InteractiveSessionFil
 		if f.ServerID != "" && s.ServerID != f.ServerID {
 			continue
 		}
+		// 与生产 pgstore 同语义：归属过滤在 SQL 内、LIMIT 之前（契约 12.3
+		// 第 4 条——先 LIMIT 再过滤会让他人会话占满窗口）。
+		if f.UserID != "" && s.UserID != f.UserID {
+			continue
+		}
+		if f.GrantID != "" && s.GrantID != f.GrantID {
+			continue
+		}
 		items = append(items, *s)
 	}
 	return items, nil
@@ -489,10 +497,12 @@ func TestTermWSUpgradeSucceeds(t *testing.T) {
 	}
 }
 
-// TestTermOpenFailureReleasesConsumedGrant 覆盖第 4 轮走查 medium 的第二半：
-// 预检通过但 Open 仍失败（全局会话上限）时，必须回滚本次消费的
-// consumed_at 并写 terminal.grant_released 审计，授权保留可重试。
-func TestTermOpenFailureReleasesConsumedGrant(t *testing.T) {
+// TestTermOpenFailureKeepsGrantUsable 覆盖第 4 轮走查 medium 场景在 00017
+// 语义下的不变量：预检通过但 Open 失败（全局会话上限）时——
+//   - 授权不被消费（00017 起授权从不消费，失败尝试无副作用）；
+//   - 不留脏会话行（失败的尝试不占活动会话计数）；
+//   - 不写 terminal.grant_released（该审计只属于旧的单次消费回滚）。
+func TestTermOpenFailureKeepsGrantUsable(t *testing.T) {
 	env := newTermTestEnv(t)
 	// 默认 MaxSessions=4：把 4 条 active 会话放在其它服务器上，目标服务器
 	// 本身没有活动会话（预检放行，失败发生在 Open 的全局上限判定）。
@@ -511,11 +521,20 @@ func TestTermOpenFailureReleasesConsumedGrant(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "TERM_SESSION_LIMIT") {
 		t.Fatalf("open over limit: status = %d body = %s", rec.Code, rec.Body.String())
 	}
+	// 授权保持完全可用（未消费、未撤销），失败尝试不产生任何会话行。
 	env.st.mu.Lock()
-	released := env.st.approvals[grantID]
+	grant := env.st.approvals[grantID]
 	env.st.mu.Unlock()
-	if released.ConsumedAt != nil {
-		t.Fatalf("failed open left grant %s consumed at %v", grantID, released.ConsumedAt)
+	if grant.ConsumedAt != nil {
+		t.Fatalf("failed open consumed grant %s at %v", grantID, grant.ConsumedAt)
+	}
+	// 失败尝试不产生会话行（脏行会占用同服务器互斥计数）。
+	rows, err := env.st.table.List(context.Background(), store.InteractiveSessionFilter{ServerID: serverID})
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("failed open left %d session rows on target server", len(rows))
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -525,23 +544,19 @@ func TestTermOpenFailureReleasesConsumedGrant(t *testing.T) {
 	}
 	env.st.mu.Lock()
 	defer env.st.mu.Unlock()
-	found := false
 	for _, row := range env.st.auditLogs {
 		if row.Action == "terminal.grant_released" && row.ResourceID == grantID {
-			found = true
-			break
+			t.Fatal("terminal.grant_released must not be written without consumption (00017)")
 		}
-	}
-	if !found {
-		t.Fatal("terminal.grant_released audit missing after rollback")
 	}
 }
 
-// TestTermWSDialFailureReleasesConsumedGrant 覆盖第 10 轮走查 medium：
-// POST 创建会话已消费 grant，但 WS 升级后 SSH 拨号失败时，会话以 error
-// 收尾；审批的 consumed_at 必须回滚并写 terminal.grant_released，授权
-// 保留可重试（契约 12.3 第 12 条），用户不必重新找审批人。
-func TestTermWSDialFailureReleasesConsumedGrant(t *testing.T) {
+// TestTermWSDialFailureKeepsGrantUsable 覆盖第 10 轮走查 medium 场景在
+// 00017 语义下的不变量：POST 创建会话（记录所依据的授权 id），WS 升级后
+// SSH 拨号失败时会话以 error 收尾；授权从不被消费，无需回滚——失败后
+// 同一授权立即可再次开会话（fail-closed 不受影响：会话行 error 不占活动
+// 计数、授权校验只认「approved + 未撤销 + 未过期」）。
+func TestTermWSDialFailureKeepsGrantUsable(t *testing.T) {
 	env := newTermTestEnv(t)
 	serverID := env.createServer(t, "linux", store.AuthMethodPassword)
 	grantID := env.grant(t, serverID)
@@ -557,8 +572,8 @@ func TestTermWSDialFailureReleasesConsumedGrant(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatalf("unmarshal session: %v", err)
 	}
-	// grant_id 不进 API 响应（json:"-"），但必须在会话行持久化，供 WS
-	// 拨号失败时回滚对应审批。
+	// grant_id 不进 API 响应（json:"-"），但必须在会话行持久化（审计：
+	// 本次连接依据哪条授权）。
 	stored, err := env.st.TerminalSessions().Get(context.Background(), created.Session.ID)
 	if err != nil {
 		t.Fatalf("get created session: %v", err)
@@ -595,7 +610,7 @@ func TestTermWSDialFailureReleasesConsumedGrant(t *testing.T) {
 		}
 	}
 
-	// 会话行以 error 收尾。
+	// 会话行以 error 收尾（不留脏 active 行：计数与重试不受影响）。
 	rowDeadline := time.Now().Add(5 * time.Second)
 	for {
 		row, err := env.st.TerminalSessions().Get(context.Background(), created.Session.ID)
@@ -608,56 +623,17 @@ func TestTermWSDialFailureReleasesConsumedGrant(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// 授权回滚：consumed_at 清空（handler 在 manager 收尾后同步执行）。
-	releaseDeadline := time.Now().Add(5 * time.Second)
-	for {
-		env.st.mu.Lock()
-		ap := env.st.approvals[grantID]
-		env.st.mu.Unlock()
-		if ap.ConsumedAt == nil {
-			break
-		}
-		if time.Now().After(releaseDeadline) {
-			t.Fatalf("dial failure left grant %s consumed at %v", grantID, ap.ConsumedAt)
-		}
-		time.Sleep(20 * time.Millisecond)
+	// 授权未受失败影响（无消费、无撤销）；同一授权立即可再次开会话。
+	env.st.mu.Lock()
+	ap := env.st.approvals[grantID]
+	env.st.mu.Unlock()
+	if ap.ConsumedAt != nil {
+		t.Fatalf("dial failure consumed grant %s at %v (00017 must not consume)", grantID, ap.ConsumedAt)
 	}
-
-	// 授权回滚与审计都由 WS 收尾 goroutine 异步完成：ReleaseGrant 先把
-	// consumed_at 清空，审计随后才 Enqueue。冷缓存/并发包负载下，上一轮
-	// 轮询可能在两者之间返回，单次 Flush 会赶在入队前执行（实测偶发
-	// 「grant_released audit missing」）。按截止时间反复 Flush + 扫描。
-	auditDeadline := time.Now().Add(5 * time.Second)
-	found := false
-	for !found {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := env.auditW.Flush(ctx)
-		cancel()
-		if err != nil {
-			t.Fatalf("flush audit: %v", err)
-		}
-		env.st.mu.Lock()
-		for _, auditRow := range env.st.auditLogs {
-			if auditRow.Action == "terminal.grant_released" && auditRow.ResourceID == grantID {
-				found = true
-				break
-			}
-		}
-		env.st.mu.Unlock()
-		if found {
-			break
-		}
-		if time.Now().After(auditDeadline) {
-			t.Fatal("terminal.grant_released audit missing after dial failure")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// 同一 grant 可重试（授权已保留）；新会话创建成功即证明未被烧掉。
 	rec = env.do(http.MethodPost, "/api/term/sessions",
 		`{"server_id":"`+serverID+`","grant_id":"`+grantID+`"}`)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("retry with released grant: status = %d body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("retry after dial failure: status = %d body = %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -779,4 +755,154 @@ func TestTermRecordingDownload(t *testing.T) {
 	if rec.Code != http.StatusPartialContent || len(rec.Body.String()) != 11 {
 		t.Fatalf("range download: status = %d len = %d", rec.Code, len(rec.Body.String()))
 	}
+}
+
+// loginAsOperator 在 term 环境创建 operator 用户并登录（无 audit:read，
+// 供归属过滤测试使用；admin 有 audit:read 不过滤）。
+func (e *termTestEnv) loginAsOperator(t *testing.T) string {
+	t.Helper()
+	e.st.mu.Lock()
+	e.st.users["term-operator"] = store.User{
+		ID: "user-term-op", Username: "term-operator", PasswordHash: getAdminHash(),
+		Role: store.RoleOperator, Enabled: true,
+		CreatedAt: time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC),
+	}
+	e.st.mu.Unlock()
+	body := `{"username":"term-operator","password":"` + testPassword + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", testOrigin)
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator login status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Header().Get("Set-Cookie")
+	parts := strings.SplitN(raw, ";", 2)
+	return strings.TrimPrefix(parts[0], sessionCookieName+"=")
+}
+
+// doAs 以指定会话发起 term 环境请求。
+func (e *termTestEnv) doAs(cookie, method, path, body string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Origin", testOrigin)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestTermSessionListOwnRowsInSQL 覆盖契约 12.3 第 4 条的回归：非
+// audit:read 的归属过滤必须在 LIMIT 之前（SQL WHERE）完成。他人较新的
+// 会话占满 limit 窗口时，本人的列表不得为空——修复前先 LIMIT 再在 Go
+// 侧过滤，limit=1 时恒返回他人会话、本人列表空。
+func TestTermSessionListOwnRowsInSQL(t *testing.T) {
+	env := newTermTestEnv(t)
+	serverID := env.createServer(t, "linux", store.AuthMethodPassword)
+	opCookie := env.loginAsOperator(t)
+
+	// operator 的会话（较旧）；随后注入他人的会话（较新，按 created_at
+	// DESC 排前）。归属条件在 SQL 内生效时，operator 视角 limit=1 仍能看到
+	// 自己的会话。UserID 是 json:"-" 不进响应体，按会话 ID 对照。
+	own, err := env.st.table.Create(context.Background(), store.CreateTerminalSessionParams{
+		ServerID: serverID, UserID: "user-term-op", Cols: 120, Rows: 40, StartedAt: time.Now().UTC().Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.st.table.Create(context.Background(), store.CreateTerminalSessionParams{
+		ServerID: serverID, UserID: "user-1", Cols: 120, Rows: 40, StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// operator（无 audit:read）+ limit=1：只返回自己的那条（较旧）。
+	rec := env.doAs(opCookie, http.MethodGet, "/api/term/sessions?limit=1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("operator list: %d %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Items []store.TerminalSession `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 {
+		t.Fatalf("operator list items = %d, want 1（归属过滤后仍可分页）: %s", len(list.Items), rec.Body.String())
+	}
+	if list.Items[0].ID != own.ID {
+		t.Fatalf("operator saw session %q; want own row %q only", list.Items[0].ID, own.ID)
+	}
+
+	// admin（有 audit:read）仍看全部会话。
+	rec = env.do(http.MethodGet, "/api/term/sessions", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin list: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("admin list items = %d, want 2（audit:read 不归属过滤）", len(list.Items))
+	}
+}
+
+// TestTermSessionConflictCarriesHolder 覆盖 409 冲突体：同服务器已有活动
+// 会话时 error.details.holder_display_name 携带占用者显示名（display_name
+// 为空回退 username）——自己占用自己残留会话时可据此区分，他人占用时
+// 提示「谁在用」。只暴露显示名，不含占用者 id/邮箱。
+func TestTermSessionConflictCarriesHolder(t *testing.T) {
+	env := newTermTestEnv(t)
+	serverID := env.createServer(t, "linux", store.AuthMethodPassword)
+	env.createSession(t, serverID) // admin（user-1）占用
+
+	opCookie := env.loginAsOperator(t)
+	grantID := env.grantFor(t, serverID, "user-term-op")
+	rec := env.doAs(opCookie, http.MethodPost, "/api/term/sessions",
+		`{"server_id":"`+serverID+`","grant_id":"`+grantID+`"}`)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "TERM_SESSION_EXISTS") {
+		t.Fatalf("conflict: status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Error struct {
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := body.Error.Details["holder_display_name"].(string); got != "admin" {
+		t.Fatalf("holder_display_name = %v, want admin（占用者显示名）", body.Error.Details["holder_display_name"])
+	}
+	// 只暴露显示名：details 不得出现占用者 id 或其它用户字段。
+	if _, leak := body.Error.Details["holder_id"]; leak {
+		t.Fatalf("details must not expose holder id: %v", body.Error.Details)
+	}
+}
+
+// grantFor 注入指定请求人的已批准 term grant（归属过滤/冲突测试用；
+// termTestEnv.grant 固定请求人 admin）。
+func (e *termTestEnv) grantFor(t *testing.T, serverID, userID string) string {
+	t.Helper()
+	id := uuid.NewString()
+	now := time.Now().UTC()
+	expires := now.Add(30 * time.Minute)
+	holder := serverID
+	kind := "term"
+	e.st.mu.Lock()
+	e.st.approvals[id] = store.Approval{
+		ID: id, Source: "terminal", ServerID: &holder, ServerName: "mem-server",
+		Status: store.ApprovalApproved, RequestedBy: userID,
+		GrantKind: &kind, GrantExpiresAt: &expires, RequestedAt: now, ExpiresAt: expires,
+	}
+	e.st.mu.Unlock()
+	return id
 }

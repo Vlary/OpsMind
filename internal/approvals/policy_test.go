@@ -14,7 +14,7 @@ import (
 )
 
 // TestNeedsApprovalMatrix 逐格断言契约 2.11 约定 2 的写死矩阵
-// （6 条件 × 4 档 = 24 格；standard 列=一至五期现行行为）。
+// （8 条件 × 4 档；standard 列「审批减负」批起只对 safe 且只读免审）。
 func TestNeedsApprovalMatrix(t *testing.T) {
 	cases := []struct {
 		name string
@@ -22,12 +22,22 @@ func TestNeedsApprovalMatrix(t *testing.T) {
 		want map[store.ApprovalMode]bool
 	}{
 		{
-			"safe, auto_exec=true",
+			"safe 只读, auto_exec=true",
+			PolicyInput{AutoExecEnabled: true, Level: risk.LevelSafe, ReadOnly: true},
+			map[store.ApprovalMode]bool{store.ApprovalModeAll: true, store.ApprovalModeStandard: false, store.ApprovalModeHigh: false, store.ApprovalModeNone: false},
+		},
+		{
+			"safe 只读, auto_exec=false",
+			PolicyInput{AutoExecEnabled: false, Level: risk.LevelSafe, ReadOnly: true},
+			map[store.ApprovalMode]bool{store.ApprovalModeAll: true, store.ApprovalModeStandard: false, store.ApprovalModeHigh: false, store.ApprovalModeNone: false},
+		},
+		{
+			"safe 非只读, auto_exec=true",
 			PolicyInput{AutoExecEnabled: true, Level: risk.LevelSafe},
 			map[store.ApprovalMode]bool{store.ApprovalModeAll: true, store.ApprovalModeStandard: false, store.ApprovalModeHigh: false, store.ApprovalModeNone: false},
 		},
 		{
-			"safe, auto_exec=false",
+			"safe 非只读, auto_exec=false",
 			PolicyInput{AutoExecEnabled: false, Level: risk.LevelSafe},
 			map[store.ApprovalMode]bool{store.ApprovalModeAll: true, store.ApprovalModeStandard: true, store.ApprovalModeHigh: false, store.ApprovalModeNone: false},
 		},
@@ -59,6 +69,35 @@ func TestNeedsApprovalMatrix(t *testing.T) {
 			if got := NeedsApproval(in); got != want {
 				t.Errorf("matrix[%s][%s] = %v, want %v", c.name, mode, got, want)
 			}
+		}
+	}
+}
+
+// TestNeedsApprovalStandardSafeDirect 「审批减负」批起的 standard 只读免审
+// 语义：safe 且只读的命令（df/uptime 类）在服务器自动执行关闭时也直执行
+// （否则新上架服务器连只读巡检都要审批）；safe 但非只读的操作（容器 start）
+// 在自动执行关闭时仍必须审批（服务器级硬保护不放松），开启时直执行；
+// all 档不受影响，仍然全部命令审批。
+func TestNeedsApprovalStandardSafeDirect(t *testing.T) {
+	safe := PolicyInput{Mode: store.ApprovalModeStandard, AutoExecEnabled: false, Level: risk.LevelSafe, ReadOnly: true}
+	if NeedsApproval(safe) {
+		t.Error("standard + safe read-only + auto_exec=false should execute directly (read-only exempt)")
+	}
+	safeNotReadOnly := PolicyInput{Mode: store.ApprovalModeStandard, AutoExecEnabled: false, Level: risk.LevelSafe}
+	if !NeedsApproval(safeNotReadOnly) {
+		t.Error("standard + safe non-read-only (e.g. container start) + auto_exec=false must require approval (hard protection)")
+	}
+	if NeedsApproval(PolicyInput{Mode: store.ApprovalModeStandard, AutoExecEnabled: true, Level: risk.LevelSafe}) {
+		t.Error("standard + safe non-read-only + auto_exec=true should execute directly")
+	}
+	needs := PolicyInput{Mode: store.ApprovalModeStandard, AutoExecEnabled: false, Level: risk.LevelNeedsApproval, Severity: risk.SeverityWarning}
+	if !NeedsApproval(needs) {
+		t.Error("standard + needs_approval + auto_exec=false still requires approval (hard protection)")
+	}
+	for _, lvl := range []risk.Level{risk.LevelSafe, risk.LevelNeedsApproval} {
+		in := PolicyInput{Mode: store.ApprovalModeAll, AutoExecEnabled: false, Level: lvl, Severity: risk.SeverityWarning}
+		if !NeedsApproval(in) {
+			t.Errorf("all mode must approve everything (level=%s, auto_exec=false)", lvl)
 		}
 	}
 }

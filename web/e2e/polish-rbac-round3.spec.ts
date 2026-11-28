@@ -75,7 +75,7 @@ test('单管理员降级：审批页顶部中文说明 + 批准按钮置灰（�
   expect(serverId, 'e2e 需要至少一台播种服务器').toBeTruthy();
   const grantResponse = await page.request.post('/api/term/grants', {
     headers: { Origin: 'http://localhost:4173' },
-    data: { server_id: serverId },
+    data: { server_id: serverId, reason: 'e2e: 降级模式审批卡说明验证' },
   });
   expect(grantResponse.status(), await grantResponse.text()).toBe(202);
 

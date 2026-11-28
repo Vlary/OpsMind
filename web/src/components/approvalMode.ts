@@ -31,7 +31,10 @@ export const APPROVAL_MODE_META: Record<ApprovalMode, ApprovalModeMeta> = {
   standard: {
     value: 'standard',
     label: '危险命令审批',
-    description: '危险命令需人工批准，只读命令免审直接执行（默认档，与一至五期行为一致）。',
+    // 审批减负批：只读命令不再要求服务器开「自动执行」——standard 下直接
+    // 执行；会改动系统的非只读操作（如容器启动）仍受该开关硬保护。
+    description:
+      '只读命令免审直接执行，危险命令需人工批准（默认档）；关闭了「自动执行」开关的服务器仍会拦截会改动系统的非只读操作。',
     danger: false,
   },
   high: {

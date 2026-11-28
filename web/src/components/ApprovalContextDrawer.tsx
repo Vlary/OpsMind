@@ -15,6 +15,7 @@ import { qk } from '../api/queryKeys';
 import type { components } from '../api/schema';
 import ApiErrorAlert from './admin/ApiErrorAlert';
 import { ApiRequestError, failureFromError, toApiFailure } from './admin/apiError';
+import { osLabel } from './admin/meta';
 import CodeBlock from './CodeBlock';
 import RiskBadge from './RiskBadge';
 
@@ -120,9 +121,34 @@ export default function ApprovalContextDrawer({
                   ? `${context.server.name}（${context.server.host}）`
                   : context.approval.server_name || '未知'}
               </Descriptions.Item>
+              {/* 00017 补强（走查）：上下文接口返回完整 Server 对象——终端/
+                  RDP 授权申请的审批者需要标签与操作系统来判断放行（命令类
+                  审批的上下文同理）。server 为 null（如已删除）时缺省。 */}
+              {context.server ? (
+                <>
+                  <Descriptions.Item label="操作系统">
+                    {osLabel(context.server.os)}
+                  </Descriptions.Item>
+                  <Descriptions.Item label="标签">
+                    {context.server.tags.length > 0 ? (
+                      <Space size={4} wrap>
+                        {context.server.tags.map((tag) => (
+                          <Tag key={tag}>{tag}</Tag>
+                        ))}
+                      </Space>
+                    ) : (
+                      <Typography.Text type="secondary">—</Typography.Text>
+                    )}
+                  </Descriptions.Item>
+                </>
+              ) : null}
               <Descriptions.Item label="风险">
                 <Space size={8} wrap>
-                  <RiskBadge level={context.approval.risk_level} />
+                  {/* L6（走查 low）：终端/RDP 授权申请与审批卡同口径——徽章
+                      （绿色「安全」）对它语义错位，只对命令/策略审批显示。 */}
+                  {context.approval.source === 'terminal' ? null : (
+                    <RiskBadge level={context.approval.risk_level} />
+                  )}
                   <Typography.Text>{context.approval.reason || '—'}</Typography.Text>
                 </Space>
               </Descriptions.Item>

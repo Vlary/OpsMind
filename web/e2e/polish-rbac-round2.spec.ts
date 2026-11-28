@@ -216,9 +216,10 @@ test.describe('RBAC 第 2 轮：终端授权的发起人与审批者入口', () 
 
     const operatorContext = await browser.newContext({ storageState: OPERATOR_STATE_FILE });
     const operatorPage = await operatorContext.newPage();
+    // 00017：申请理由必填（1–500 字），缺省 400 VALIDATION_FAILED。
     const grantCreated = await operatorPage.request.post('/api/term/grants', {
       headers: { Origin: ORIGIN },
-      data: { server_id: serverId },
+      data: { server_id: serverId, reason: 'e2e: 第 2 轮走查的终端授权申请' },
     });
     expect(grantCreated.status(), await grantCreated.text()).toBe(202);
     const grantId = ((await grantCreated.json()) as { approval: { id: string } }).approval.id;
@@ -233,14 +234,17 @@ test.describe('RBAC 第 2 轮：终端授权的发起人与审批者入口', () 
     expect(decided.status(), await decided.text()).toBe(200);
 
     try {
-      // 3) 发起人侧：GET /api/term/grants 列出该授权，/term 顶部出现提示。
+      // 3) 发起人侧：GET /api/term/grants 列出该授权，/term 顶部出现提示
+      //    （00017：授权长期有效，提示卡不再有「尚未使用/到期」与消费按钮）。
       await operatorPage.goto('/term');
       const available = operatorPage.getByTestId('term-available-grants');
       await expect(available).toBeVisible({ timeout: 20_000 });
-      await expect(available).toContainText(/你有 \d+ 条已批准、尚未使用的终端授权/);
-      await expect(available.getByRole('button', { name: '使用该授权' })).toBeVisible();
+      await expect(available).toContainText(/你有 \d+ 条已批准的终端授权/);
+      await expect(available).toContainText('长期有效');
+      await expect(available.getByRole('button')).toHaveCount(0);
 
-      // 4) 审批者侧：/approvals 的「最近已决策」仍能看到终端授权行与有效期。
+      // 4) 审批者侧：/approvals 的「最近已决策」仍能看到终端授权行与
+      //    长期有效说明（00017：不再有「待发起人使用」消费态）。
       await reviewerPage.goto('/approvals');
       const decidedCard = reviewerPage.getByTestId('decided-approvals');
       await expect(decidedCard).toBeVisible({ timeout: 20_000 });
@@ -249,10 +253,10 @@ test.describe('RBAC 第 2 轮：终端授权的发起人与审批者入口', () 
       await expect(
         rows
           .filter({ hasText: serverName })
-          .or(rows.filter({ hasText: '待发起人使用' }))
+          .or(rows.filter({ hasText: '长期有效' }))
           .first(),
       ).toBeVisible({ timeout: 20_000 });
-      await expect(decidedCard).toContainText('待发起人使用');
+      await expect(decidedCard).toContainText('长期有效，管理员可随时撤销');
     } finally {
       // 清理：服务器由 admin 删除；审批行保留为审计事实，由库生命周期收尾。
       await adminPage.request.delete(`/api/servers/${serverId}`, {

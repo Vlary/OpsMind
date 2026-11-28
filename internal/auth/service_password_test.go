@@ -26,12 +26,12 @@ func TestChangePasswordUpdatesHashAndRevokesSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := svc.ChangePassword(context.Background(), user.ID, "old-pw", "new-pw-42"); err != nil {
+	if err := svc.ChangePassword(context.Background(), user.ID, "old-pw", "new-password-42"); err != nil {
 		t.Fatalf("ChangePassword: %v", err)
 	}
 
 	// 哈希已更新为新密码。
-	if !VerifyPassword(st.users[adminUsername].PasswordHash, "new-pw-42") {
+	if !VerifyPassword(st.users[adminUsername].PasswordHash, "new-password-42") {
 		t.Fatal("stored hash does not match the new password")
 	}
 	// 全部会话被吊销：两个 token 都不再通过鉴权。
@@ -45,8 +45,36 @@ func TestChangePasswordUpdatesHashAndRevokesSessions(t *testing.T) {
 	if _, err := svc.Login(context.Background(), adminUsername, "old-pw", "1.1.1.1", "ua"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("old password accepted after change: %v", err)
 	}
-	if _, err := svc.Login(context.Background(), adminUsername, "new-pw-42", "1.1.1.1", "ua"); err != nil {
+	if _, err := svc.Login(context.Background(), adminUsername, "new-password-42", "1.1.1.1", "ua"); err != nil {
 		t.Fatalf("new password rejected: %v", err)
+	}
+}
+
+// TestChangePasswordRejectsSamePassword：新密码等于当前密码必须拒绝——
+// 离线重置打印的随机密码满足强度策略，允许原样重设会让 must_change_password
+// 形同虚设（评审 low）。走 PasswordPolicyError（HTTP 层 400 带中文原因）。
+func TestChangePasswordRejectsSamePassword(t *testing.T) {
+	st := newFakeStore()
+	svc := NewService(st, Config{SessionTTL: time.Hour})
+	if err := svc.EnsureAdmin(context.Background(), "same-password-42", nil); err != nil {
+		t.Fatal(err)
+	}
+	user := st.users[adminUsername]
+
+	err := svc.ChangePassword(context.Background(), user.ID, "same-password-42", "same-password-42")
+	var perr *PasswordPolicyError
+	if !errors.As(err, &perr) {
+		t.Fatalf("err = %v, want *PasswordPolicyError", err)
+	}
+	if !strings.Contains(perr.Reason, "不能与当前密码相同") {
+		t.Fatalf("reason = %q, want 不能与当前密码相同", perr.Reason)
+	}
+	// 密码与会话都未变。
+	if !VerifyPassword(st.users[adminUsername].PasswordHash, "same-password-42") {
+		t.Fatal("hash changed on rejected attempt")
+	}
+	if st.users[adminUsername].MustChangePassword {
+		t.Fatal("must_change_password changed on rejected attempt")
 	}
 }
 
@@ -91,9 +119,29 @@ func TestChangePasswordNewPasswordBounds(t *testing.T) {
 			t.Fatalf("%s: err = %v, want ErrPasswordInvalid", name, err)
 		}
 	}
-	// 恰好 72 字节（bcrypt 上限）必须允许。
-	if err := svc.ChangePassword(context.Background(), user.ID, "old-pw", strings.Repeat("x", 72)); err != nil {
+	// 72 字节但无数字：强度策略拒绝（ErrPasswordInvalid）。
+	if err := svc.ChangePassword(context.Background(), user.ID, "old-pw", strings.Repeat("x", 72)); !errors.Is(err, ErrPasswordInvalid) {
+		t.Fatalf("72-byte password without digits = %v, want ErrPasswordInvalid", err)
+	}
+	// 错误旧密码 + 弱新密码：仍统一 401（强度校验在凭据验证之后）。
+	if err := svc.ChangePassword(context.Background(), user.ID, "wrong", "x"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("wrong old + weak new = %v, want ErrInvalidCredentials", err)
+	}
+	// 凭据通过但强度不足：返回携带中文原因的策略错误。
+	err := svc.ChangePassword(context.Background(), user.ID, "old-pw", "short")
+	var perr *PasswordPolicyError
+	if !errors.As(err, &perr) || perr.Reason == "" {
+		t.Fatalf("weak new password = %v, want *PasswordPolicyError with reason", err)
+	}
+	// 恰好 72 字节（bcrypt 上限）且满足强度策略（含数字）必须允许，放在
+	// 最后执行（成功即改密，后续断言要用新密码当旧密码）。
+	if err := svc.ChangePassword(context.Background(), user.ID, "old-pw", strings.Repeat("x", 59)+"1234567890123"); err != nil {
 		t.Fatalf("72-byte password rejected: %v", err)
+	}
+	// 与用户名前缀相同但不是用户名：放行（「不得与用户名相同」是全等比较，
+	// 小写 admin 只有 5 字符，先被长度规则拦截，该规则由 password_test 覆盖）。
+	if err := svc.ChangePassword(context.Background(), user.ID, strings.Repeat("x", 59)+"1234567890123", adminUsername+"12345678"); err != nil {
+		t.Fatalf("username-prefixed password = %v, want nil", err)
 	}
 }
 
@@ -107,20 +155,20 @@ func TestChangePasswordStoreBranches(t *testing.T) {
 	user := base.users[adminUsername]
 
 	// 用户不存在 → ErrInvalidCredentials（不区分暴露原因）。
-	if err := svc.ChangePassword(ctx, "no-such-user", "old-pw", "new-pw"); !errors.Is(err, ErrInvalidCredentials) {
+	if err := svc.ChangePassword(ctx, "no-such-user", "old-pw", "new-password-42"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("missing user: %v", err)
 	}
 
 	// ByID 存储错误 → 原样传播。
 	dbErr := errors.New("db unavailable")
 	if err := NewService(&errUsersStore{fakeStore: base, byIDErr: dbErr}, Config{SessionTTL: time.Hour}).
-		ChangePassword(ctx, user.ID, "old-pw", "new-pw"); !errors.Is(err, dbErr) {
+		ChangePassword(ctx, user.ID, "old-pw", "new-password-42"); !errors.Is(err, dbErr) {
 		t.Fatalf("ByID error not propagated: %v", err)
 	}
 
 	// 事务内 UpdatePassword 失败 → 原样传播，且密码与会话都未被改动。
 	if err := NewService(&errUsersStore{fakeStore: base, updateErr: dbErr}, Config{SessionTTL: time.Hour}).
-		ChangePassword(ctx, user.ID, "old-pw", "new-pw"); !errors.Is(err, dbErr) {
+		ChangePassword(ctx, user.ID, "old-pw", "new-password-42"); !errors.Is(err, dbErr) {
 		t.Fatalf("UpdatePassword error not propagated: %v", err)
 	}
 	if !VerifyPassword(base.users[adminUsername].PasswordHash, "old-pw") {

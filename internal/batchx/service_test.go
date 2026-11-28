@@ -549,22 +549,24 @@ func resultByServer(results []store.BatchResult, serverID string) *store.BatchRe
 // G36 主线：逐台分派
 // ---------------------------------------------------------------------------
 
-// TestDispatchPerServerRouting 覆盖 G36 分派三分支（同一命令）：safe+
-// auto_exec 直执行、safe 未开 auto_exec 建 source=batch 审批、server 不
-// 存在 skipped。forbidden 分支见 TestDispatchForbiddenSkips（批量命令统一，
-// forbidden 命令全台跳过）。
+// TestDispatchPerServerRouting 覆盖 G36 分派分支（同一命令）：needs_approval
+// 逐台建 source=batch 审批（审批减负批起 standard 档 auto_exec 不再让
+// needs_approval 直执行——审批面由门限矩阵决定）、server 不存在 skipped。
+// safe 直执行分支（审批减负批起 auto_exec=false 亦然）见
+// TestDispatchSafeExecutesWithoutAutoExec；forbidden 分支见
+// TestDispatchForbiddenSkips（批量命令统一，forbidden 命令全台跳过）。
 func TestDispatchPerServerRouting(t *testing.T) {
 	fx := newFixture(t, ServiceConfig{})
 	fx.ssh.output = "ok"
-	fx.addServer("srv-direct", true)   // ls safe + auto_exec → 直接执行
-	fx.addServer("srv-approve", false) // safe 但未开 auto_exec → 审批
+	fx.addServer("srv-direct", true)   // auto_exec=true，但 needs_approval 仍审批
+	fx.addServer("srv-approve", false) // auto_exec=false，needs_approval 审批
 	fx.startAudit(t)
 
 	ctx := context.Background()
 	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
-		Description: "对所有 web 机器执行 df -h",
+		Description: "对所有 web 机器执行服务重启",
 		CreatedBy:   &testBatchRequester,
-		Command:     "ls -la",
+		Command:     "systemctl restart nginx",
 		ServerIDs:   []string{"srv-direct", "srv-approve", "srv-gone"},
 		Source:      store.BatchSourceConsole,
 	})
@@ -580,29 +582,17 @@ func TestDispatchPerServerRouting(t *testing.T) {
 		t.Fatalf("results = %d, want 3", len(results))
 	}
 
-	// safe+auto_exec：executed，命令逐字节一致。
-	fx.waitResultStatus(t, job.ID, "srv-direct", store.BatchResultExecuted)
+	// needs_approval（standard 档恒审批，auto_exec=true 不例外）：不执行。
 	results = fx.resultsOf(t, job.ID)
 	direct := resultByServer(results, "srv-direct")
 	if direct == nil {
 		t.Fatal("srv-direct missing")
 	}
-	if direct.Output != "ok" || direct.ExitCode == nil || *direct.ExitCode != 0 {
-		t.Fatalf("srv-direct output/exit = %+v", direct)
-	}
-	found := false
-	fx.ssh.mu.Lock()
-	for _, c := range fx.ssh.calls {
-		if c.Command == "ls -la" {
-			found = true
-		}
-	}
-	fx.ssh.mu.Unlock()
-	if !found {
-		t.Fatal("fake ssh did not receive the exact command")
+	if direct.Status != store.BatchResultAwaitingApproval || direct.ApprovalID == nil {
+		t.Fatalf("srv-direct = %+v, want awaiting_approval with approval", direct)
 	}
 
-	// safe 未开 auto_exec：source=batch 审批（conversation/tool_call NULL、
+	// needs_approval：source=batch 审批（conversation/tool_call NULL、
 	// command 逐字节一致）+ result awaiting_approval。
 	approve := resultByServer(results, "srv-approve")
 	if approve == nil || approve.Status != store.BatchResultAwaitingApproval || approve.ApprovalID == nil {
@@ -612,13 +602,13 @@ func TestDispatchPerServerRouting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approval get: %v", err)
 	}
-	if ap.Source != "batch" || ap.Command != "ls -la" {
+	if ap.Source != "batch" || ap.Command != "systemctl restart nginx" {
 		t.Fatalf("approval = %+v", ap)
 	}
 	if ap.ConversationID != nil || ap.ToolCallID != nil {
 		t.Fatalf("batch approval must have NULL conversation/tool_call: %+v", ap)
 	}
-	if !strings.Contains(ap.Reason, "对所有 web 机器执行 df -h") {
+	if !strings.Contains(ap.Reason, "对所有 web 机器执行服务重启") {
 		t.Fatalf("approval reason should carry description context: %q", ap.Reason)
 	}
 
@@ -633,8 +623,67 @@ func TestDispatchPerServerRouting(t *testing.T) {
 		t.Fatalf("job status = %q, want running", job.Status)
 	}
 
-	// 审计：batch.created + 直执行台 command.executed（forbidden 审计见
-	// TestDispatchForbiddenSkips）。
+	// 审计：batch.created（forbidden 审计见 TestDispatchForbiddenSkips）。
+	deadline := time.Now().Add(3 * time.Second)
+	var actions []string
+	for {
+		actions = fx.auditActions()
+		if hasAll(actions, actionBatchCreated) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !hasAll(actions, actionBatchCreated) {
+		t.Fatalf("audit actions = %v", actions)
+	}
+}
+
+// TestDispatchSafeExecutesWithoutAutoExec 审批减负批起 standard 档只读免审：
+// safe 命令（ls）在 auto_exec=false 的服务器上也直接执行——此前必须开
+// auto_exec，新上架服务器默认关闭导致连只读批量巡检都要逐台审批。
+func TestDispatchSafeExecutesWithoutAutoExec(t *testing.T) {
+	fx := newFixture(t, ServiceConfig{})
+	fx.ssh.output = "ok"
+	fx.addServer("srv-ro", false) // safe + auto_exec=false → 仍直执行（审批减负批）
+	fx.startAudit(t)
+
+	ctx := context.Background()
+	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
+		Description: "只读盘点",
+		CreatedBy:   &testBatchRequester,
+		Command:     "ls -la",
+		ServerIDs:   []string{"srv-ro"},
+		Source:      store.BatchSourceConsole,
+	})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+
+	// executed，命令逐字节一致。
+	fx.waitResultStatus(t, job.ID, "srv-ro", store.BatchResultExecuted)
+	r := resultByServer(fx.resultsOf(t, job.ID), "srv-ro")
+	if r == nil {
+		t.Fatal("srv-ro missing")
+	}
+	if r.Output != "ok" || r.ExitCode == nil || *r.ExitCode != 0 {
+		t.Fatalf("srv-ro output/exit = %+v", r)
+	}
+	if r.ApprovalID != nil {
+		t.Fatalf("safe command must not create approval, got %v", *r.ApprovalID)
+	}
+	found := false
+	fx.ssh.mu.Lock()
+	for _, c := range fx.ssh.calls {
+		if c.Command == "ls -la" {
+			found = true
+		}
+	}
+	fx.ssh.mu.Unlock()
+	if !found {
+		t.Fatal("fake ssh did not receive the exact command")
+	}
+
+	// 审计：batch.created + 直执行台 command.executed。
 	deadline := time.Now().Add(3 * time.Second)
 	var actions []string
 	for {
@@ -713,9 +762,11 @@ func TestApprovalDecideApproveExecutesAndBackfills(t *testing.T) {
 	fx.addServer("web-1", false)
 	ctx := context.Background()
 
+	// 审批减负批起 safe 命令不再建审批（TestDispatchSafeExecutesWithoutAutoExec），
+	// 审批闭环用 needs_approval 命令验证。
 	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
 		CreatedBy: &testBatchRequester,
-		Command:   "df -h", ServerIDs: []string{"web-1"}, Source: store.BatchSourceConsole,
+		Command:   "systemctl restart nginx", ServerIDs: []string{"web-1"}, Source: store.BatchSourceConsole,
 	})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -758,9 +809,10 @@ func TestApprovalDecideDeny(t *testing.T) {
 	fx := newFixture(t, ServiceConfig{})
 	fx.addServer("web-1", false)
 	ctx := context.Background()
+	// needs_approval 命令（审批减负批起 safe 命令不再建审批）。
 	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
 		CreatedBy: &testBatchRequester,
-		Command:   "df -h", ServerIDs: []string{"web-1"},
+		Command:   "systemctl restart nginx", ServerIDs: []string{"web-1"},
 	})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -797,7 +849,8 @@ func TestApprovalIndependence(t *testing.T) {
 	ctx := context.Background()
 	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
 		CreatedBy: &testBatchRequester,
-		Command:   "systemctl status nginx", ServerIDs: []string{"web-1", "web-2"},
+		// needs_approval 命令（systemctl status 是 safe，审批减负批起不再建审批）。
+		Command: "systemctl restart nginx", ServerIDs: []string{"web-1", "web-2"},
 	})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -839,9 +892,10 @@ func TestExpireScanConvergesExpiredApprovals(t *testing.T) {
 	fx := newFixture(t, ServiceConfig{})
 	fx.addServer("web-1", false)
 	ctx := context.Background()
+	// needs_approval 命令（审批减负批起 safe 命令不再建审批）。
 	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
 		CreatedBy: &testBatchRequester,
-		Command:   "df -h", ServerIDs: []string{"web-1"},
+		Command:   "systemctl restart nginx", ServerIDs: []string{"web-1"},
 	})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -944,9 +998,10 @@ func TestCancelAwaitingApproval(t *testing.T) {
 	fx.addServer("web-1", false)
 	fx.addServer("web-2", false)
 	ctx := context.Background()
+	// needs_approval 命令（审批减负批起 safe 命令不再建审批）。
 	job, err := fx.svc.Dispatch(ctx, store.CreateBatchJobParams{
 		CreatedBy: &testBatchRequester,
-		Command:   "df -h", ServerIDs: []string{"web-1", "web-2"},
+		Command:   "systemctl restart nginx", ServerIDs: []string{"web-1", "web-2"},
 	})
 	if err != nil {
 		t.Fatalf("Dispatch: %v", err)
@@ -1088,7 +1143,7 @@ func TestDedupeAllocBudget(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 网络设备：经注入的 ExecFunc 分类路由（safe+auto_exec 才直执行）
+// 网络设备：经注入的 ExecFunc 分类路由（safe 只读按门限判定直执行）
 // ---------------------------------------------------------------------------
 
 func TestNetworkDeviceViaInjectedExecFunc(t *testing.T) {

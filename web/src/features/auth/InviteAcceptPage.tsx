@@ -24,6 +24,7 @@ import {
 } from '../../components/admin/apiError';
 import { themeConfig } from '../../styles/theme';
 import { useTheme } from '../../styles/themePreference';
+import { passwordPolicyValidator } from './passwordPolicy';
 import '../../styles/admin.css';
 
 interface InviteFormValues {
@@ -140,9 +141,12 @@ export default function InviteAcceptPage() {
             <Form.Item
               name="new_password"
               label="新密码"
+              // 即时校验只做前端拿得到信息的规则（兑换前拿不到用户名，
+              // 不比用户名）；弱口令表以后端为准，400 的具体中文原因由
+              // describeInviteFailure → describeFailure 直接透出。
               rules={[
                 { required: true, message: '请输入新密码' },
-                { min: 1, max: 72, message: '密码长度需在 1..72 字节之间' },
+                passwordPolicyValidator(),
               ]}
             >
               <Input.Password prefix={<LockOutlined />} autoComplete="new-password" />

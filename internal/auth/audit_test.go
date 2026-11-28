@@ -29,7 +29,7 @@ func TestAcceptTokenAuditedFallsBackWithoutOutbox(t *testing.T) {
 	}
 
 	auditCalled := false
-	kind, userID, auditInTx, err := svc.AcceptTokenAudited(context.Background(), d.token, "new-pw", "受邀者", "198.51.100.7",
+	kind, userID, auditInTx, err := svc.AcceptTokenAudited(context.Background(), d.token, "invitee-pass-42", "受邀者", "198.51.100.7",
 		func(k store.UserTokenKind, uid string) audit.Event {
 			auditCalled = true
 			return audit.Event{ActorType: "user", ActorID: uid, Action: "user.invite_accepted", ResourceID: uid}
@@ -57,7 +57,7 @@ func TestChangePasswordAuditedFallsBackWithoutOutbox(t *testing.T) {
 	user := st.users[adminUsername]
 
 	auditCalled := false
-	auditInTx, err := svc.ChangePasswordAudited(context.Background(), user.ID, "old-pw", "new-pw", func() audit.Event {
+	auditInTx, err := svc.ChangePasswordAudited(context.Background(), user.ID, "old-pw", "new-password-42", func() audit.Event {
 		auditCalled = true
 		return audit.Event{ActorType: "user", ActorID: user.ID, Action: "auth.password_changed"}
 	})

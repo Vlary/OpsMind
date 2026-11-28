@@ -10,6 +10,8 @@ import {
   toApiFailure,
   writeHeaders,
 } from '../../components/admin/apiError';
+import { passwordPolicyError } from './passwordPolicy';
+import { useMe } from './useMe';
 
 interface ChangePasswordValues {
   oldPassword: string;
@@ -24,12 +26,6 @@ interface ChangePasswordModalProps {
   onSuccess: () => void;
 }
 
-// 后端 bcrypt 明文上限按字节计（internal/auth maxPasswordBytes=72），
-// 中文等多字节字符需按 UTF-8 字节数校验，避免提交必然被拒的值。
-function passwordByteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}
-
 // 顶栏头像下拉「修改密码」弹窗：校验旧密码 → 设置新密码。
 // 成功后服务端吊销全部会话，本组件只上报 onSuccess，导航与清缓存由
 // 调用方（AppShell）处理。
@@ -39,6 +35,10 @@ export default function ChangePasswordModal({
   onSuccess,
 }: ChangePasswordModalProps) {
   const [form] = Form.useForm<ChangePasswordValues>();
+  // 顶栏入口必然已登录，me 缓存（qk.me）里有当前用户名：强度策略的
+  // 「不等于用户名」规则在此可用（邀请页拿不到底账则跳过该条）。
+  const { data: me } = useMe();
+  const username = me?.user.username ?? '';
 
   const changeMutation = useMutation({
     mutationFn: async (values: ChangePasswordValues) => {
@@ -108,19 +108,24 @@ export default function ChangePasswordModal({
         <Form.Item
           name="newPassword"
           label="新密码"
+          // 「与当前密码相同」用户刚输入过旧密码，前端可直接判定；其余强度
+          // 规则共用 passwordPolicy（弱口令表以后端为准，400 的具体原因由
+          // describeChangePasswordFailure → describeFailure 透出）。
+          dependencies={['oldPassword']}
           rules={[
             { required: true, message: '请输入新密码' },
-            {
+            ({ getFieldValue }) => ({
               validator: (_rule, value: string | undefined) => {
-                if (value === undefined || value === '') {
+                if (!value) {
                   return Promise.resolve();
                 }
-                if (passwordByteLength(value) > 72) {
-                  return Promise.reject(new Error('新密码不能超过 72 字节（中文占 3 字节）'));
+                if (value === getFieldValue('oldPassword')) {
+                  return Promise.reject(new Error('新密码不能与当前密码相同'));
                 }
-                return Promise.resolve();
+                const error = passwordPolicyError(value, username);
+                return error ? Promise.reject(new Error(error)) : Promise.resolve();
               },
-            },
+            }),
           ]}
         >
           <Input.Password placeholder="请输入新密码" autoComplete="new-password" />

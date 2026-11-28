@@ -215,3 +215,36 @@ func (r *memUsers) RevokeUnusedInvites(_ context.Context, username string, at ti
 	}
 	return n, nil
 }
+
+// HasInviteFromCreatorIP 与 postgres 实现同口径（含已使用/已过期的历史邀请；
+// created_by 指向本人时不算「创建者为他人」），供登录同 IP 告警的窄接口
+// 断言在内存测试环境生效。
+func (r *memUsers) HasInviteFromCreatorIP(_ context.Context, username, ip string) (bool, error) {
+	m := (*memStore)(r)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ip == "" {
+		return false, nil
+	}
+	for _, token := range m.tokens {
+		if token.Kind != store.UserTokenInvite || token.Username != username || token.CreatorIP == "" {
+			continue
+		}
+		if token.CreatorIP != ip {
+			continue
+		}
+		if token.CreatedBy != nil && uIDByUsername(m, username) == *token.CreatedBy {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// uIDByUsername 在已持锁的前提下按用户名查 id；查不到返回空串。
+func uIDByUsername(m *memStore, username string) string {
+	if u, ok := m.users[username]; ok {
+		return u.ID
+	}
+	return ""
+}

@@ -256,6 +256,15 @@ describe('RdpSessionController', () => {
     expect(controller.getState().error).toBe('Upstream not found');
   });
 
+  it('已连接后隧道层错误 → disconnected（00017 撤销断开：网关关 WS 无 close 帧，1006 派生 tunnel error、message 为空）', () => {
+    const { controller, client, tunnel } = setup();
+    client.onstatechange?.(GUAC_CLIENT_STATE.CONNECTED);
+    // guacamole WebSocketTunnel 对异常关闭（1006）派生 UPSTREAM_NOT_FOUND
+    // 且不带 message——按「连接已断开」呈现而非「连接失败」。
+    tunnel.onerror?.({ code: 0x0200, message: '' });
+    expect(controller.getState().phase).toBe('disconnected');
+  });
+
   it('服务端无错误状态直接关 WS（tunnel CLOSED）：连接期 failed 兜底、已连接后 disconnected', () => {
     // 连接期（NormalClosure 1000 → SUCCESS 不触发 onerror，只有状态回环）。
     const first = setup();

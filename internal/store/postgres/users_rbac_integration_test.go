@@ -245,3 +245,140 @@ func TestUserInviteExpiryAndReissue(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestUserCreateEmptyRoleFallsBackToAuditor：应用层空角色兜底与迁移 00013
+// 的列默认一致（auditor，失败关闭）——漏传角色不得静默拿到 operator 的
+// execute:write。
+func TestUserCreateEmptyRoleFallsBackToAuditor(t *testing.T) {
+	cleanDB(t)
+	ctx := context.Background()
+	u, err := testDB.Users().Create(ctx, store.CreateUserParams{
+		Username:     "fallback-role",
+		PasswordHash: "$2a$12$fallback",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if u.Role != store.RoleAuditor {
+		t.Fatalf("role = %q, want auditor (fail-closed default)", u.Role)
+	}
+}
+
+// TestUserTokensInviteFromCreatorIP：登录「同 IP 告警」（契约 12.5）的
+// 数据源——含已使用/已过期邀请；创建者为本人的记录不算。
+func TestUserTokensInviteFromCreatorIP(t *testing.T) {
+	cleanDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	admin := mustUser(t)
+	pending, err := testDB.Users().Create(ctx, store.CreateUserParams{
+		Username: "ip-bob", PasswordHash: "!pending",
+		Role: store.RoleAuditor, Enabled: false, Email: "ip-bob@example.com",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	mk := func(t *testing.T, hashByte byte, createdBy *string, used bool) {
+		t.Helper()
+		h := make([]byte, 32)
+		for i := range h {
+			h[i] = hashByte
+		}
+		// invite 行必须满足迁移 00012 的 CHECK：user_id 为 NULL 且带 role
+		//（「创建者是本人」用 CreatedBy 指向受邀者自己构造）。
+		role := store.RoleAuditor
+		tok, err := testDB.Users().CreateToken(ctx, store.CreateUserTokenParams{
+			Kind: store.UserTokenInvite, Username: "ip-bob",
+			Email: "ip-bob@example.com", Role: &role, TokenHash: h,
+			ExpiresAt: now.Add(30 * time.Minute), CreatedBy: createdBy,
+			CreatorIP: "203.0.113.9", DeliveredChannel: "smtp", CreatedAt: now,
+		})
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		if used {
+			if ok, err := testDB.Users().MarkTokenUsed(ctx, tok.ID, now); err != nil || !ok {
+				t.Fatalf("MarkTokenUsed = %v, %v", ok, err)
+			}
+		}
+	}
+	adminID := admin.ID
+	pendingID := pending.ID
+	// 创建者为 admin 的未使用邀请。
+	mk(t, 0x01, &adminID, false)
+	// 已使用的邀请同样计入（登录告警覆盖历史邀请）。
+	mk(t, 0x02, &adminID, true)
+	// 创建者=本人：不算「创建者为他人」。
+	mk(t, 0x03, &pendingID, false)
+
+	// 窄接口能力探测：与生产调用方（auth 同 IP 告警）同口径。
+	prober, ok := testDB.Users().(interface {
+		HasInviteFromCreatorIP(ctx context.Context, username, ip string) (bool, error)
+	})
+	if !ok {
+		t.Fatal("postgres Users() must implement HasInviteFromCreatorIP")
+	}
+	has, err := prober.HasInviteFromCreatorIP(ctx, "ip-bob", "203.0.113.9")
+	if err != nil || !has {
+		t.Fatalf("same creator ip = %v, %v; want true", has, err)
+	}
+	if has, err := prober.HasInviteFromCreatorIP(ctx, "ip-bob", "198.51.100.7"); err != nil || has {
+		t.Fatalf("different ip = %v, %v; want false", has, err)
+	}
+	if has, err := prober.HasInviteFromCreatorIP(ctx, "ip-bob", ""); err != nil || has {
+		t.Fatalf("empty ip = %v, %v; want false", has, err)
+	}
+	if has, err := prober.HasInviteFromCreatorIP(ctx, "nobody", "203.0.113.9"); err != nil || has {
+		t.Fatalf("unknown username = %v, %v; want false", has, err)
+	}
+}
+
+// TestSessionsRevokeAll：`aiops sessions revoke-all` 的存储路径——删除全部
+// 会话并返回行数（数据库从备份恢复后的收敛手段，契约 12.3 第 25 条）。
+func TestSessionsRevokeAll(t *testing.T) {
+	cleanDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	admin := mustUser(t)
+	mkSession := func(idByte byte) {
+		t.Helper()
+		hash := make([]byte, 32)
+		for i := range hash {
+			hash[i] = idByte
+		}
+		if _, err := testDB.Sessions().Create(ctx, store.CreateSessionParams{
+			UserID: admin.ID, TokenHash: hash,
+			ExpiresAt: now.Add(time.Hour), IP: "203.0.113.5", CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+	}
+	mkSession(0x01)
+	mkSession(0x02)
+
+	revoker, ok := testDB.Sessions().(interface {
+		RevokeAllSessions(ctx context.Context) (int64, error)
+	})
+	if !ok {
+		t.Fatal("postgres Sessions() must implement RevokeAllSessions")
+	}
+	n, err := revoker.RevokeAllSessions(ctx)
+	if err != nil {
+		t.Fatalf("RevokeAllSessions: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("deleted = %d, want 2", n)
+	}
+	hash := make([]byte, 32)
+	for i := range hash {
+		hash[i] = 0x01
+	}
+	if _, err := testDB.Sessions().ByTokenHash(ctx, hash); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session survived revoke-all: %v", err)
+	}
+	if n, err := revoker.RevokeAllSessions(ctx); err != nil || n != 0 {
+		t.Fatalf("second revoke = %d, %v; want 0", n, err)
+	}
+}

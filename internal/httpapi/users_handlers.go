@@ -22,6 +22,13 @@ const (
 	codeSelfOperation       = "SELF_OPERATION"
 	codeDeliveryUnavailable = "DELIVERY_UNAVAILABLE"
 	codeInvitePending       = "INVITE_PENDING"
+	// codeEmailImmutable 表示目标的登记邮箱不可修改：admin/approver 的邮箱
+	// 是密码重置链接的投递目标、是审批链恢复路径的一部分——改掉邮箱就能把
+	// 「重置密码」劫持到攻击者信箱，再由攻击者自己发起重置完成接管（绕过
+	// 职责分离）。这两个角色的邮箱一律冻结；需要更换时停用后重新创建。
+	codeEmailImmutable = "EMAIL_IMMUTABLE"
+	// maxEmailLength 是登记邮箱的字符上限（RFC 5321/5321 的 path 上限 254）。
+	maxEmailLength = 254
 )
 
 // errInvitePending 表示目标账号仍持有未使用的 invite token（含已过期）：
@@ -34,6 +41,25 @@ var (
 	emailPattern    = regexp.MustCompile(`^[^@\s]+@[^@\s]+$`)
 )
 
+// maskEmail 脱敏邮箱：保留本地名首字符与 @ 及域名，其余字符以 * 代替
+// （bob@example.com → b**@example.com）。审计只用于辨认「指到哪个域」，
+// 不收集明文 PII；无 @ 的输入保留首字符其余打码。
+func maskEmail(email string) string {
+	at := strings.Index(email, "@")
+	if at < 0 {
+		r := []rune(email)
+		if len(r) == 0 {
+			return ""
+		}
+		return string(r[0]) + strings.Repeat("*", len(r)-1)
+	}
+	local := []rune(email[:at])
+	if len(local) == 0 {
+		return email[at:]
+	}
+	return string(local[0]) + strings.Repeat("*", len(local)-1) + email[at:]
+}
+
 type createUserRequest struct {
 	Username    string     `json:"username"`
 	Email       string     `json:"email"`
@@ -45,6 +71,9 @@ type updateUserRequest struct {
 	Role        *store.Role `json:"role"`
 	Enabled     *bool       `json:"enabled"`
 	DisplayName *string     `json:"display_name"`
+	// Email 是已激活账号的可选换邮箱字段：重置密码链接永远发到登记邮箱，
+	// 不允许改邮箱会让恢复路径锁死在入职时的地址上。
+	Email *string `json:"email"`
 }
 
 // userIDParam 读取路径中的用户 id；空值按 404 处理。
@@ -119,7 +148,7 @@ func (d *Deps) handleCreateUser(c *gin.Context) {
 		writeError(c, apierr.ValidationFailed, "invalid username")
 		return
 	}
-	if req.Email == "" || !emailPattern.MatchString(req.Email) {
+	if req.Email == "" || !emailPattern.MatchString(req.Email) || len(req.Email) > maxEmailLength {
 		writeError(c, apierr.ValidationFailed, "invalid email")
 		return
 	}
@@ -132,7 +161,10 @@ func (d *Deps) handleCreateUser(c *gin.Context) {
 		return
 	}
 	if d.Auth == nil || !d.Auth.CanDeliver() {
-		writeErrorStatus(c, http.StatusServiceUnavailable, codeDeliveryUnavailable, "no delivery channel available")
+		// message 统一英文短句（两条出路：配 SMTP，或主机侧离线建号）；
+		// 中文文案由前端文案表按 code 展示。
+		writeErrorStatus(c, http.StatusServiceUnavailable, codeDeliveryUnavailable,
+			`delivery unavailable; configure SMTP or run "aiops user invite" on the host`)
 		return
 	}
 
@@ -223,6 +255,13 @@ func (d *Deps) handleCreateUser(c *gin.Context) {
 					"email_changed": emailChanged,
 				},
 			}
+			// 重发邀请可以改角色（含改成 admin），与 user.update 对齐记录
+			// 变更前后角色——只写新角色无法回答「这个账号原来是什么」；
+			// 角色实际没变时不写这两个字段。
+			if req.Role != existing.Role {
+				auditEv.Detail["from_role"] = string(existing.Role)
+				auditEv.Detail["to_role"] = string(req.Role)
+			}
 		case errors.Is(gerr, store.ErrNotFound):
 			u, cerr := tx.Users().Create(ctx, store.CreateUserParams{
 				Username:     req.Username,
@@ -283,14 +322,16 @@ func (d *Deps) handleCreateUser(c *gin.Context) {
 	c.JSON(http.StatusCreated, created)
 }
 
-// handleUpdateUser 修改角色/启停/展示名。
+// handleUpdateUser 修改角色/启停/展示名/邮箱。
 //
 // 护栏（契约 12.3 第 14/15 条）：
 //   - 不能停用自己、不能改自己的 role → 409 SELF_OPERATION；
 //   - 不能停用/降级最后一个启用的管理员 → 409 LAST_ADMIN（store 在同一
 //     事务取 advisory lock 后判定，deferred trigger 兜底）；
-//   - role/enabled 变更在同一事务内用 Sessions().DeleteByUser 吊销目标全部
-//     auth session。
+//   - admin/approver 的邮箱不可修改 → 403 EMAIL_IMMUTABLE（邮箱是密码重置
+//     的投递目标，改邮箱等于劫持审批链账号的恢复路径，见 12.8）；
+//   - role/enabled/邮箱实际变化在同一事务内用 Sessions().DeleteByUser 吊销
+//     目标全部 auth session，并收敛其 pending 审批与已批准授权。
 func (d *Deps) handleUpdateUser(c *gin.Context) {
 	id, ok := d.userIDParam(c)
 	if !ok {
@@ -300,12 +341,16 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 	if !bindJSONStrict(c, &req) {
 		return
 	}
-	if req.Role == nil && req.Enabled == nil && req.DisplayName == nil {
+	if req.Role == nil && req.Enabled == nil && req.DisplayName == nil && req.Email == nil {
 		writeError(c, apierr.ValidationFailed, "at least one field is required")
 		return
 	}
 	if req.Role != nil && !req.Role.Valid() {
 		writeError(c, apierr.ValidationFailed, "invalid role")
+		return
+	}
+	if req.Email != nil && (!emailPattern.MatchString(*req.Email) || len(*req.Email) > maxEmailLength) {
+		writeError(c, apierr.ValidationFailed, "invalid email")
 		return
 	}
 	if req.DisplayName != nil && utf8.RuneCountInString(*req.DisplayName) > 100 {
@@ -325,6 +370,15 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 		writeErrorStatus(c, http.StatusConflict, codeSelfOperation, "cannot disable yourself or change your own role")
 		return
 	}
+	// admin/approver 的邮箱冻结（契约 12.8）：不论操作者是谁（含改自己）。
+	// 只拦「实际变化」——前端整表单提交未变化的 email 不至于把展示名等
+	// 合法更新一起挡掉；攻击者接管必须把邮箱改成自己的，必然触发这里。
+	emailChanged := req.Email != nil && *req.Email != target.Email
+	if emailChanged && (target.Role == store.RoleAdmin || target.Role == store.RoleApprover) {
+		writeErrorStatus(c, http.StatusForbidden, codeEmailImmutable,
+			"email of admin/approver accounts cannot be changed; disable the account and create a new one")
+		return
+	}
 
 	// 契约 9.7 动作名：user.update（含角色变更，详情在 changes）、
 	// user.enable/user.disable。会话吊销与审计 outbox 同事务提交。
@@ -333,10 +387,14 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 	// 管理员在用户页多点一次保存、或并发两人对同一人提交相同 role/enabled，
 	// 不应把目标账号全部会话踢下线。此前按「请求里带了这个字段」判定，
 	// 已启用账号再提交 enabled=true 也会 401 掉对方的 /auth/me。
+	//
+	// 邮箱实际变化与 role/enabled 同口径（契约 12.6）：重置密码链接只发
+	// 登记邮箱，换邮箱等于换恢复路径——旧会话必须吊销、待处理审批与已
+	// 批准授权必须作废，否则攻击者改完邮箱后旧会话/旧审批仍在。
 	roleChanged := req.Role != nil && *req.Role != target.Role
 	enabledChanged := req.Enabled != nil && *req.Enabled != target.Enabled
 	displayNameChanged := req.DisplayName != nil && *req.DisplayName != target.DisplayName
-	revokeRequired := roleChanged || enabledChanged
+	revokeRequired := roleChanged || enabledChanged || emailChanged
 
 	action := "user.update"
 	detail := map[string]any{"target_user_id": id}
@@ -349,6 +407,10 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 	}
 	if req.DisplayName != nil {
 		changes["display_name"] = *req.DisplayName
+	}
+	if req.Email != nil {
+		// 与 detail 的 from/to_email 同口径：changes 只落脱敏形态，不落明文。
+		changes["email"] = maskEmail(*req.Email)
 	}
 	detail["changes"] = changes
 	if req.Role != nil && *req.Role != target.Role {
@@ -367,14 +429,24 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 	if req.DisplayName != nil {
 		detail["display_name_changed"] = displayNameChanged
 	}
+	if req.Email != nil {
+		detail["email_changed"] = emailChanged
+		if emailChanged {
+			// 换邮箱必须留变更事实：密码重置链接永远发到登记邮箱，审计员要
+			// 能追溯「恢复路径被指到哪里」。但审计明细会被长期保留，落明文
+			// 邮箱等于把 PII 写进审计——与 user.invite_resent 同口径，只落
+			// 脱敏形态（保留首字符与 @ 及域名，其余打码）。
+			detail["from_email"] = maskEmail(target.Email)
+			detail["to_email"] = maskEmail(*req.Email)
+		}
+	}
 	// 「请求里带了字段」与「值真的变了」是两件事：重复提交同值不应吊销会话
 	//（第 2 轮走查 medium），审计里也据此区分空操作。
 	//
-	// 第 4 轮走查 low：changed 只表示权限类变更（role/enabled）；仅改展示名
-	// 必须为 false（契约 9.7「仅展示名更新或重复提交同值时为 false」），
-	// 展示名变化由 display_name_changed 单独表达，审计员才能用 changed 区分
-	// 「权限变更」与「改昵称」。
-	detail["changed"] = roleChanged || enabledChanged
+	// 第 4 轮走查 low：仅改展示名必须为 false（契约 9.7），展示名变化由
+	// display_name_changed 单独表达；email 实际变化纳入 changed——它现在
+	// 与 role/enabled 同口径吊销会话（changed=false 却踢人下线会误导审计员）。
+	detail["changed"] = roleChanged || enabledChanged || emailChanged
 	auditEv := audit.Event{
 		ActorType:    "user",
 		ActorID:      actor.ID,
@@ -404,17 +476,18 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 			Role:        req.Role,
 			Enabled:     req.Enabled,
 			DisplayName: req.DisplayName,
+			Email:       req.Email,
 			UpdatedAt:   now,
 		})
 		if err != nil {
 			return err
 		}
 		updated = u
-		// 角色变更/停用立即吊销目标全部 auth session（含当前会话），并在
-		// 同一事务收敛其 pending 审批、awaiting_approval tool_call、已批准
-		// 未消费的 terminal grant 与 batch awaiting_approval 台——否则账号
-		// 重新启用后旧审批仍可被批准并触发执行（评审 high）。
-		// 仅展示名变更、或提交与现状相同的 role/enabled 不吊销。
+		// 角色变更/停用/换邮箱立即吊销目标全部 auth session（含当前会话），
+		// 并在同一事务收敛其 pending 审批、awaiting_approval tool_call、
+		// 已批准未消费的 terminal grant 与 batch awaiting_approval 台——
+		// 否则账号重新启用后旧审批仍可被批准并触发执行（评审 high）。
+		// 仅展示名变更、或提交与现状相同的 role/enabled/邮箱不吊销。
 		if revokeRequired {
 			if err := tx.Sessions().DeleteByUser(ctx, id); err != nil {
 				return err
@@ -447,11 +520,23 @@ func (d *Deps) handleUpdateUser(c *gin.Context) {
 		return
 	}
 
-	// 停用/改角色后立即断开已建立的交互 WS 与 SSE，并唤醒等待中的审批方
-	//（评审发现：仅删 auth session 不足以让已有 shell 停止执行）。
-	// 与事务内吊销同口径：只在 role/enabled 实际变化时执行。
+	// 停用/改角色/换邮箱后立即断开已建立的交互 WS 与 SSE，并唤醒等待中的
+	// 审批方（评审发现：仅删 auth session 不足以让已有 shell 停止执行）。
+	// 与事务内吊销同口径：只在 role/enabled/邮箱实际变化时执行。
 	if revokeRequired {
 		d.revokeAfterCommit(ctx, id)
+	}
+	// 邮箱变更后向旧邮箱投递一封不含令牌的通知（契约 12.6）：投递失败只记
+	// 日志、不回滚变更——通知邮件没有令牌，失败没有安全后果；与「invite/
+	// reset 令牌投递失败整体回滚」是两种口径。必须在事务提交之后发送：
+	// 放在事务内且失败返回错误会把整个邮箱变更回滚掉。
+	if emailChanged && d.Auth != nil {
+		if nerr := d.Auth.NotifyEmailChanged(ctx, target.Email, updated.Username); nerr != nil {
+			if d.Log != nil {
+				d.Log.Warn("email change notice to the old address failed; the change is kept",
+					"target_user_id", id, "error", nerr.Error())
+			}
+		}
 	}
 	if !outboxUsed {
 		d.auditEnqueue(c, auditEv)
@@ -481,7 +566,8 @@ func (d *Deps) handleResetUserPassword(c *gin.Context) {
 		return
 	}
 	if d.Auth == nil || !d.Auth.CanDeliver() {
-		writeErrorStatus(c, http.StatusServiceUnavailable, codeDeliveryUnavailable, "no delivery channel available")
+		writeErrorStatus(c, http.StatusServiceUnavailable, codeDeliveryUnavailable,
+			`delivery unavailable; configure SMTP or run "aiops admin reset" on the host`)
 		return
 	}
 

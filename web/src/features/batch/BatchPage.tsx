@@ -406,9 +406,13 @@ function RiskPreview({
   if (!preview) {
     return null;
   }
+  // 批量执行只走 SSH 命令，对审批策略恒标记「只读」（internal/batchx/
+  // service.go：ReadOnly = decision.Level == safe）——默认门限下安全级
+  // 命令不受目标服务器「自动执行」开关影响、恒直执行；唯一例外是
+  // 「全部审批」门限（该档连只读命令也逐台审批）。
   const hint =
     preview.risk_level === 'safe'
-      ? '全部目标将直接执行'
+      ? '全部目标将直接执行（「全部审批」门限除外，该档下仍逐台审批）'
       : preview.risk_level === 'needs_approval'
         ? '每台目标将创建审批，逐台批准后执行'
         : '命令被风险规则禁止：全部目标将跳过';

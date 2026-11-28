@@ -98,8 +98,13 @@ export interface paths {
          * @description 校验 `old_password` 后将密码更新为 `new_password`，写审计
          *     `auth.password_changed`；成功后吊销该用户全部会话（含当前会话），
          *     清除 `opsmind_session` Cookie，客户端须引导重新登录。
-         *     `new_password` 长度 1..72 字节（bcrypt 明文上限）；`old_password`
-         *     错误返回 401 并写审计 `auth.password_change_failed`。必须携带 Origin。
+         *     `new_password` 须满足强度策略：至少 12 个字符且不超过 72 字节
+         *     （UTF-8 按字节计，bcrypt 明文上限）、同时包含字母与数字、不得与
+         *     用户名相同、不得为常见弱口令、不得与当前密码相同（离线重置打印的
+         *     随机密码不允许原样重设）；不满足返回 400 `VALIDATION_FAILED` 与
+         *     具体中文原因。
+         *     `old_password` 错误返回 401 并写审计 `auth.password_change_failed`。
+         *     必须携带 Origin。
          */
         post: operations["changePassword"];
         delete?: never;
@@ -120,7 +125,9 @@ export interface paths {
         /**
          * 接受邀请并设置密码
          * @description 公开端点：使用一次性 invite/reset token 设置新密码。token 只存 SHA-256、30 分钟有效、单次使用；
-         *     invite 接受后启用已存在的停用用户行（enabled=true），reset 接受后重置已存在用户的密码。创建者 IP 兑换返回 403 SELF_REDEEM_FORBIDDEN。
+         *     invite 接受后启用已存在的停用用户行（enabled=true），reset 接受后重置已存在用户的密码。
+         *     `new_password` 须满足强度策略（见 InviteAcceptRequest.new_password，违反返回 400 与中文原因）。
+         *     创建者 IP 兑换返回 403 SELF_REDEEM_FORBIDDEN，并写 `auth.invite_redeem_self_rejected` 审计留痕（明细不含令牌）。
          *     必须携带 Origin；按 IP 限流。
          */
         post: operations["acceptInvite"];
@@ -147,7 +154,7 @@ export interface paths {
          * 创建用户并发送邀请（同名未激活账号重发邀请）
          * @description 需要权限 `user:write`。请求不含密码；服务端生成一次性 invite token，
          *     经 SMTP/IM 通知通道直达目标 email，**不在响应中返回 token**。新用户行 enabled=false，
-         *     invite_pending=true；目标接受邀请后 enabled=true。无可用投递通道返回 503 DELIVERY_UNAVAILABLE。
+         *     invite_pending=true；目标接受邀请后 enabled=true。无可用投递通道返回 503 DELIVERY_UNAVAILABLE（提示可配置 SMTP，或在主机上运行 `aiops user invite` 离线建号）。
          *     同名账号若尚未启用且仍持有未使用的 invite token（含已过期），视为「重发邀请」：
          *     作废旧链接、重新签发并投递，返回同一用户行（201），不重复建行；已启用账号返回 409。
          *     必须携带 Origin。
@@ -177,10 +184,15 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * 修改角色/启停/展示名
-         * @description 需要权限 `user:write`。`role`/`enabled`/`display_name` 至少一项。
+         * 修改角色/启停/展示名/邮箱
+         * @description 需要权限 `user:write`。`role`/`enabled`/`display_name`/`email` 至少一项。
          *     不能停用自己或修改自己的 role；不能停用/降级最后一个 enabled admin（409 LAST_ADMIN）。
-         *     改 role 或 enabled 会在同一事务吊销目标全部 auth session、关闭 live 终端/RDP、取消 pending 审批。
+         *     `email` 校验基本格式且不超过 254 字符（超限 400）。admin/approver 账号的邮箱
+         *     不可修改（403 EMAIL_IMMUTABLE：邮箱是密码重置链接的投递目标、审批链恢复路径的一部分，
+         *     不论操作者是谁、包括改自己；需要更换时停用后重新创建）；operator/auditor 的邮箱
+         *     实际变化时与 role/enabled 同一事务吊销目标全部 auth session、关闭 live 终端/RDP、
+         *     取消 pending 审批，并向旧邮箱投递一封不含令牌的通知（通知投递失败只记日志，不回滚变更）。
+         *     仅实际变化时写审计并记录脱敏后的变更前后值（不含其他敏感字段）。
          *     停用（enabled=false）是唯一删除语义，不提供物理 DELETE。必须携带 Origin。
          */
         patch: operations["updateUser"];
@@ -649,7 +661,10 @@ export interface paths {
         post?: never;
         /**
          * 删除会话
-         * @description 级联删除消息、工具调用、审批；审计日志保留。
+         * @description 级联删除消息、工具调用、审批；审计日志保留。`conversation.delete`
+         *     审计 detail 带级联明细：`{conversation_id, title（截断）, messages,
+         *     tool_calls, approvals}`（被删各类行数；计数可能截断时另带
+         *     `counts_truncated=true`）。
          */
         delete: operations["deleteConversation"];
         options?: never;
@@ -881,7 +896,7 @@ export interface paths {
          *     `requested_by == decided_by` 返回 403 APPROVAL_SELF_DECISION 且保持 pending；
          *     legacy pending 且 edited_command<>'' 返回 409 APPROVAL_LEGACY_EDIT。
          *     source=policy 只按创建时持久化的 policy_from/policy_to 生效，decide 不能改目标；
-         *     source=terminal 只落状态（session 创建时按 grant_kind 消费）；命令执行使用
+         *     source=terminal 只落状态（00017：批准后授权永久可用，session 创建时按用户+服务器+grant_kind 查找有效授权，不消费）；命令执行使用
          *     approval.command，永不读取 edited_command。`:id` 必须是 UUID，非 UUID 返回
          *     400 VALIDATION_FAILED（与 GET /api/approvals/{id} 一致，不得映射为 503/500）。
          *     必须携带 Origin。
@@ -1218,7 +1233,8 @@ export interface paths {
          * @description command 必须逐字节等于 report.suggestions[].command 之一。六期起按统一
          *     审批门限（契约 2.11 约定 2）分流：NeedsApproval=true 时创建 source=console
          *     审批并返回 approval（execution=null），经 decide 批准后执行；false 时本端点
-         *     同步执行并返回 execution（approval=null）。
+         *     同步执行并返回 execution（approval=null）。需要 exec:write 权限（审批减负批起
+         *     从 exec:read 改挂——本端点会实际执行写命令或创建审批）。
          */
         post: operations["diagnoseFix"];
         delete?: never;
@@ -1469,22 +1485,53 @@ export interface paths {
         };
         /**
          * 本人可用的 JIT 终端授权（00012 第 2 轮走查）
-         * @description 返回当前用户 `approved` 且未消费、未过期的 `source=terminal` 授权
-         *     （`grant_kind=term`），按 `grant_expires_at` 升序（最先到期在前）。
-         *     只按 `requested_by=当前用户` 过滤——他人授权即便有 `audit:read` 也不
-         *     可见（授权是个人凭据）。发起人据此在终端页提示「你有 N 条已批准授权」
-         *     并直接打开终端（会话创建时按 `grant_id` 单次消费）。
+         * @description 返回有效的 `source=terminal` 授权（`grant_kind=term`）：普通用户只
+         *     看到**本人**的授权（approved + 未撤销 + 未过期 + 非 00017 前已消费
+         *     的历史行，00017 起永久授权 `grant_expires_at=NULL` 排在历史行之后）
+         *     ——他人授权即便有 `audit:read` 也不可见（授权是个人凭据）。管理员
+         *     （user:write）经本端点看到全部用户的有效授权（撤销治理视图），支持
+         *     `requested_by` 过滤与 `cursor` 翻页，响应带满足条件的总数 total。
+         *     发起人据此在终端页提示「你有 N 条已批准授权」并直接打开终端（不再
+         *     要求携带 grant_id）。
          */
         get: operations["listTerminalGrants"];
         put?: never;
         /**
          * 申请 JIT 终端授权（00012）
-         * @description 创建 source=terminal/grant_kind=term 审批（grant 有效期 30 分钟），
-         *     由另一位有审批权限的用户经 POST /api/approvals/{id}/decide 批准；
-         *     创建会话时携带 grant_id 单次消费。必须携带 Origin。
+         * @description 创建 source=terminal/grant_kind=term 审批（必填申请理由 reason；
+         *     pending 行 30 分钟内未被批准即作废），由另一位有审批权限的用户经
+         *     POST /api/approvals/{id}/decide 批准。00017 起批准后的授权永久可用
+         *     直到被管理员撤销（DELETE /api/term/grants/{id}），开会话不再要求
+         *     携带 grant_id。必须携带 Origin。
          */
         post: operations["createTerminalGrant"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/term/grants/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * 撤销一条 JIT 终端授权（00017）
+         * @description 需要权限 `user:write`。把指定授权标记为已撤销（写 revoked_at/revoked_by，
+         *     status 保持 approved——审批事实不变），撤销立即生效：该用户对该服务器
+         *     的该类会话请求随即 403 TERMINAL_APPROVAL_REQUIRED，且由该授权建立的
+         *     活动终端会话被立即断开（ended_reason=grant_revoked）。撤销与
+         *     terminal.grant_revoked 审计同一事务提交。行不存在、未批准、已撤销或
+         *     grant_kind 与端点不匹配（跨类型撤销）一律返回 404，不写审计。必须
+         *     携带 Origin。
+         */
+        delete: operations["revokeTerminalGrant"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1500,6 +1547,9 @@ export interface paths {
         /**
          * 终端会话列表
          * @description 按 created_at DESC, id DESC 返回，`status` 过滤可选（active|closed）。
+         *     非 `audit:read` 角色在 SQL 过滤器层强制只返回本人会话（user_id 条件
+         *     在 LIMIT 之前，他人会话占满窗口不影响本人分页）；`audit:read`
+         *     （auditor/admin）返回全部会话。
          */
         get: operations["listTerminalSessions"];
         put?: never;
@@ -1508,7 +1558,9 @@ export interface paths {
          * @description 为 server_id 打开堡垒机式交互终端。仅支持 SSH 通道的服务器（os=linux，
          *     或 os=windows 且 auth_method 为 password/private_key）；WinRM 认证的
          *     服务器无 PTY 语义，返回 400 `TERM_UNSUPPORTED`。同一服务器同时只允许
-         *     一个活动会话（409 `TERM_SESSION_EXISTS`）；全局活动会话达到上限返回
+         *     一个活动会话（409 `TERM_SESSION_EXISTS`，错误体
+         *     `error.details.holder_display_name` 带占用者显示名——display_name
+         *     为空回退 username，只暴露显示名）；全局活动会话达到上限返回
          *     429 `TERM_SESSION_LIMIT`。创建即写审计 `session.start`（resource_type=
          *     terminal_session）。必须携带 Origin。
          */
@@ -1557,7 +1609,9 @@ export interface paths {
         };
         /**
          * 终端录制列表
-         * @description 返回有录制文件的已结束终端会话（status=closed 且 recording_file 非空），按 started_at DESC。
+         * @description 返回有录制文件的已结束终端会话（status=closed 且 recording_file 非空），
+         *     按 started_at DESC。非 `audit:read` 角色在 SQL 过滤器层强制只返回本人
+         *     会话的录制；`audit:read` 返回全部。
          */
         get: operations["listTerminalRecordings"];
         put?: never;
@@ -1602,16 +1656,38 @@ export interface paths {
         };
         /**
          * 本人可用的 JIT RDP 授权（00012 第 2 轮走查）
-         * @description 同终端；`grant_kind=rdp`。
+         * @description 同终端（`grant_kind=rdp`）：普通用户只看本人授权；管理员（user:write）
+         *     看到全部用户的有效授权，支持 `requested_by` 过滤与 `cursor` 翻页，
+         *     响应带满足条件的总数 total。
          */
         get: operations["listRdpGrants"];
         put?: never;
         /**
          * 申请 JIT RDP 授权（00012）
-         * @description 同终端 grant；grant_kind=rdp，批准后由创建 RDP 会话单次消费。
+         * @description 同终端 grant（00017 起批准后永久可用直到撤销）；grant_kind=rdp。
          */
         post: operations["createRdpGrant"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/rdp/grants/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * 撤销一条 JIT RDP 授权（00017）
+         * @description 同终端撤销（DELETE /api/term/grants/{id}）；权限 `user:write`， 撤销即时断开该授权建立的活动 RDP 会话（ended_reason=grant_revoked）， 行不存在、未批准、已撤销或 grant_kind 不匹配（跨类型撤销）返回 404。 必须携带 Origin。
+         */
+        delete: operations["revokeRdpGrant"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1624,7 +1700,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** RDP 会话列表 */
+        /**
+         * RDP 会话列表
+         * @description 非 `audit:read` 角色在 SQL 过滤器层强制只返回本人会话（user_id 条件
+         *     在 LIMIT 之前）；`audit:read`（auditor/admin）返回全部会话。
+         */
         get: operations["listRdpSessions"];
         put?: never;
         /**
@@ -1633,7 +1713,9 @@ export interface paths {
          *     不支持 resize）。服务器必须已保存密码凭据（auth_method=password/
          *     password_ntlm/password_basic），否则 400 `RDP_NO_CREDENTIALS`；非
          *     windows 服务器 400 `RDP_UNSUPPORTED`；guacd 未配置或不可达 503
-         *     `GUACD_UNAVAILABLE`。同一服务器同时只允许一个活动会话；全局上限
+         *     `GUACD_UNAVAILABLE`。同一服务器同时只允许一个活动会话（409
+         *     `RDP_SESSION_EXISTS`，错误体 `error.details.holder_display_name`
+         *     带占用者显示名——display_name 为空回退 username，只暴露显示名）；全局上限
          *     429。创建即写审计 `session.start`（resource_type=rdp_session）。
          *     服务器凭据在 Go 网关注入 guacd 握手，绝不进入浏览器。必须携带 Origin。
          */
@@ -1680,7 +1762,9 @@ export interface paths {
         };
         /**
          * RDP 录制列表
-         * @description 返回有录制文件的已结束 RDP 会话（guacd 侧 recording-name 命中的 .guac 文件），按 started_at DESC。
+         * @description 返回有录制文件的已结束 RDP 会话（guacd 侧 recording-name 命中的 .guac
+         *     文件），按 started_at DESC。非 `audit:read` 角色在 SQL 过滤器层强制
+         *     只返回本人会话的录制；`audit:read` 返回全部。
          */
         get: operations["listRdpRecordings"];
         put?: never;
@@ -1825,12 +1909,18 @@ export interface components {
             role?: components["schemas"]["Role"];
             enabled?: boolean;
             display_name?: string;
+            /**
+             * Format: email
+             * @description 换绑邮箱（密码重置链接发到登记邮箱，≤254 字符/RFC 5321）。admin/approver 账号的邮箱不可修改（403 EMAIL_IMMUTABLE——邮箱是审批链恢复路径的投递目标，改邮箱即可劫持「发起重置→兑换」流程；需要更换时停用后重新创建）；operator/auditor 实际变化时与 role/enabled 同口径吊销该账号全部会话并收敛待处理审批/已批准授权，并向旧邮箱投递一封不含令牌的通知（通知投递失败只记日志、不回滚变更）。仅实际变化时写审计并记录脱敏后的变更前后值（保留首字符与 @ 及域名，其余以 * 代替，不落明文）。
+             */
+            email?: string;
         };
         UserList: {
             items: components["schemas"]["User"][];
         };
         InviteAcceptRequest: {
             token: string;
+            /** @description 强度策略：长度 ≥12 字符且不超过 72 字节（UTF-8 按字节计，bcrypt 明文上限）、同时包含字母与数字、不得与用户名相同、不得为常见弱口令；违反返回 400 并附中文原因。 */
             new_password: string;
             display_name?: string;
         };
@@ -1848,7 +1938,7 @@ export interface components {
         };
         PasswordChangeRequest: {
             old_password: string;
-            /** @description 长度按字节计（bcrypt 明文上限 72 字节）。 */
+            /** @description 强度策略：长度 ≥12 字符且不超过 72 字节（UTF-8 按字节计，bcrypt 明文上限）、同时包含字母与数字、不得与用户名相同、不得为常见弱口令、不得与当前密码相同；违反返回 400 并附中文原因。 */
             new_password: string;
         };
         LoginResponse: {
@@ -1858,6 +1948,13 @@ export interface components {
         MeResponse: {
             user: components["schemas"]["User"];
             permissions: components["schemas"]["Permission"][];
+            /**
+             * @description 只读降级态（审批减负批）：可承担第二人职责的启用账号（admin/approver）<= 1 时为
+             *     true，与 GET /settings 的同名字段语义一致（同一判定：CountEnabledApprovers）。
+             *     降级下命令审批没有人能批准；当前用户上下文里直接携带降级标记，前端向发起人
+             *     解释审批停滞原因时不必另读设置接口；存储不可用时本字段缺省（未知状态）。
+             */
+            single_admin_degraded?: boolean;
         };
         Server: {
             /** Format: uuid */
@@ -2229,9 +2326,11 @@ export interface components {
         };
         /**
          * @description 审批门限四档（六期契约 2.11 约定 1）：all=全部命令审批（含只读）；
-         *     standard=危险命令审批、只读免审（一至五期现行默认）；high=仅高危审批
-         *     （warning 级 needs_approval 也免审）；none=免审批、全部自动执行（仍必须
-         *     落审计；auto_exec_enabled=false 为服务器级硬保护——非只读命令一律审批）。
+         *     standard=危险命令审批、只读命令免审（审批减负批起不再要求开
+         *     auto_exec_enabled；safe 但非只读的操作——如容器 start——在 auto_exec
+         *     关闭的服务器上仍进审批）；high=仅高危审批（warning 级 needs_approval
+         *     也免审）；none=免审批、全部自动执行（仍必须落审计；
+         *     auto_exec_enabled=false 为服务器级硬保护——非只读命令一律审批）。
          * @enum {string}
          */
         ApprovalMode: "all" | "standard" | "high" | "none";
@@ -2497,7 +2596,10 @@ export interface components {
             approval_mode: components["schemas"]["ApprovalMode"];
             /** Format: date-time */
             requested_at: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 过期时刻：未显式覆盖时按来源分档默认（审批减负批）——source=policy|batch 为 max(AIOPS_APPROVAL_TTL, created_at+30 分钟)（无人在盯等待/批量逐台产生，120s 内常无人批准；部署调长 TTL 时按服务 TTL，不被 30 分钟反缩短），其余来源为 AIOPS_APPROVAL_TTL（默认 120s）；terminal 授权按 grant 窗口显式传入。
+             */
             expires_at: string;
             /** Format: date-time */
             decided_at: string | null;
@@ -2525,10 +2627,28 @@ export interface components {
              * @enum {string|null}
              */
             grant_kind?: "term" | "rdp" | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 00017 起新批准的授权为 NULL（永久可用直到撤销）；仅 00012-00016 历史行带 30 分钟有效期。
+             */
             grant_expires_at?: string | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 00017 起不再写入（授权不被消费）；仅历史行保留。
+             */
             consumed_at?: string | null;
+            /**
+             * Format: date-time
+             * @description 管理员撤销时刻（00017，DELETE /api/term|rdp/grants/{id} 写入）；
+             *     NULL=未撤销。审批接口据此区分「有效」与「已撤销」展示——status
+             *     恒为 approved（审批事实），撤销不改变 status。
+             */
+            revoked_at?: string | null;
+            /**
+             * Format: uuid
+             * @description 撤销管理员 id（00017）；撤销人账号删除后为 null。
+             */
+            revoked_by?: string | null;
             /** @enum {string|null} */
             policy_from?: "all" | "standard" | "high" | "none" | null;
             /** @enum {string|null} */
@@ -2823,9 +2943,18 @@ export interface components {
         TerminalGrantCreate: {
             /** Format: uuid */
             server_id: string;
+            /**
+             * @description 申请理由（00017 必填）：去掉首尾空白后 1..500 字符（按 rune 计数），
+             *     写入审批记录并经审批详情接口返回，审批者据此判断是否放行。
+             */
+            reason: string;
         };
         TerminalGrantCreated: {
             approval: components["schemas"]["Approval"];
+            /**
+             * @description 00017 起不再返回 grant_expires_at：批准后的授权永久可用直到被
+             *     管理员撤销，30 分钟只约束申请的审批窗口。
+             */
             grant: {
                 /** Format: uuid */
                 approval_id: string;
@@ -2833,24 +2962,29 @@ export interface components {
                 grant_kind: "term" | "rdp";
                 /** Format: uuid */
                 server_id: string;
-                /** Format: date-time */
-                grant_expires_at: string;
             };
         };
         TerminalGrantList: {
             items: components["schemas"]["Approval"][];
             /** @description 本次返回的可用授权条数（与 items 长度一致，便于页面直接展示「N 条」）。 */
             count: number;
+            /** @description 满足当前过滤条件的授权总数（管理员视图与分页无关；普通用户视图等于本页条数）。 */
+            total: number;
+            /**
+             * @description 管理员视图的翻页游标（requested_at|id）；非空表示还有下一页，
+             *     作为 query 参数 cursor 传回即可。空=没有更多页。普通用户视图无此字段。
+             */
+            next_cursor?: string;
         };
         TerminalSessionCreate: {
             /** Format: uuid */
             server_id: string;
             /**
              * Format: uuid
-             * @description 已批准、未消费的 source=terminal/grant_kind=term 审批 id（00012）。
-             *     省略/空串表示消费该用户在该服务器上最新一条已批准 grant；没有
-             *     可消费 grant 返回 403 TERMINAL_APPROVAL_REQUIRED（仍要求他人批准
-             *     与单次消费）。
+             * @description 兼容旧前端（00012），00017 起忽略：服务端按「当前用户 + 服务器 +
+             *     term 类型」查找一条有效授权（approved、未撤销、未过期）；找不到
+             *     返回 403 TERMINAL_APPROVAL_REQUIRED。携带的 grant_id 仅作为查找
+             *     目标，归属校验不变（他人/跨服务器的授权不可用）。
              */
             grant_id?: string;
             /** @default 120 */
@@ -2964,8 +3098,8 @@ export interface components {
             server_id: string;
             /**
              * Format: uuid
-             * @description 已批准、未消费的 source=terminal/grant_kind=rdp 审批 id（00012）；
-             *     省略/空串消费最新一条已批准 grant。
+             * @description 兼容旧前端（00012），00017 起忽略：服务端按「当前用户 + 服务器 +
+             *     rdp 类型」查找一条有效授权；找不到返回 403 TERMINAL_APPROVAL_REQUIRED。
              */
             grant_id?: string;
             /** @default 1280 */
@@ -6514,7 +6648,12 @@ export interface operations {
     };
     listTerminalGrants: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 管理员视图按发起人过滤（治理视图按人核对影响面）； 普通用户传了也只返回本人授权。 */
+                requested_by?: string;
+                /** @description 上一页响应的 next_cursor（requested_at|id），空=第一页； 仅管理员视图支持分页，非法格式返回 400。 */
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6530,9 +6669,11 @@ export interface operations {
                     "application/json": components["schemas"]["TerminalGrantList"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
         };
     };
     createTerminalGrant: {
@@ -6559,6 +6700,34 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TerminalGrantCreated"];
                 };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    revokeTerminalGrant: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description 必须精确匹配允许的 Origin；缺失或不匹配返回 403。 */
+                Origin: components["parameters"]["Origin"];
+            };
+            path: {
+                id: components["parameters"]["IdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已撤销 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
@@ -6621,7 +6790,20 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["OriginForbidden"];
+            /**
+             * @description Origin 缺失或不匹配（`ORIGIN_FORBIDDEN`）；或当前用户对该服务器没有
+             *     他人批准的有效终端授权（`TERMINAL_APPROVAL_REQUIRED`，00017 JIT 授权
+             *     模型——终端页提供「申请授权」入口）。
+             */
+            403: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             429: components["responses"]["TooManyRequests"];
@@ -6710,7 +6892,12 @@ export interface operations {
     };
     listRdpGrants: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 管理员视图按发起人过滤；普通用户传了也只返回本人授权。 */
+                requested_by?: string;
+                /** @description 上一页响应的 next_cursor，空=第一页；仅管理员视图支持 分页，非法格式返回 400。 */
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6755,6 +6942,34 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TerminalGrantCreated"];
                 };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    revokeRdpGrant: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description 必须精确匹配允许的 Origin；缺失或不匹配返回 403。 */
+                Origin: components["parameters"]["Origin"];
+            };
+            path: {
+                id: components["parameters"]["IdPath"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 已撤销 */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
@@ -6817,7 +7032,20 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["OriginForbidden"];
+            /**
+             * @description Origin 缺失或不匹配（`ORIGIN_FORBIDDEN`）；或当前用户对该服务器没有
+             *     他人批准的有效 RDP 授权（`TERMINAL_APPROVAL_REQUIRED`，00017 JIT 授权
+             *     模型——桌面页提供「申请授权」入口）。
+             */
+            403: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             429: components["responses"]["TooManyRequests"];

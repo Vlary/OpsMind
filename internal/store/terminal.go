@@ -25,8 +25,9 @@ type TerminalSession struct {
 	ServerOS   ServerOS `json:"os"`
 	// UserID 是会话 owner（00012）；列表/WS 归属校验用，不进入 API 响应。
 	UserID string `json:"-"`
-	// GrantID 是创建会话时消费的 terminal grant（approvals.id，00015）；
-	// WS PTY 拨号失败时回滚 consumed_at 的依据，不进入 API 响应。
+	// GrantID 是创建会话所依据的 terminal grant（approvals.id，00015）；
+	// 00017 起授权不消费，撤销授权时按它关闭该授权建立的会话，不进入
+	// API 响应。
 	GrantID        string                   `json:"-"`
 	Username       string                   `json:"username"` // 发起者用户名（JOIN users.username）
 	Status         InteractiveSessionStatus `json:"status"`
@@ -47,7 +48,7 @@ type TerminalSession struct {
 type CreateTerminalSessionParams struct {
 	ServerID string
 	UserID   string
-	// GrantID 是本次创建消费的 terminal grant（approvals.id）；空串表示
+	// GrantID 是本次创建所依据的 terminal grant（approvals.id）；空串表示
 	// 无来源授权（00015 前历史行/单测直接建行）。
 	GrantID   string
 	Cols      int // 10..500，缺省 120
@@ -67,7 +68,17 @@ type CloseInteractiveSessionParams struct {
 type InteractiveSessionFilter struct {
 	Status   InteractiveSessionStatus // ""=不过滤
 	ServerID string                   // ""=不过滤
-	Limit    int                      // 1..200
+	// UserID 非空时在 SQL WHERE 内强制 t.user_id 匹配（契约 12.3 第 4 条）：
+	// 归属过滤必须发生在 LIMIT 之前，否则他人会话占满 limit 窗口、本人
+	// 列表为空（与会话目录 12.3 第 3 条同一理由）。调用方必须显式提供
+	// 用户范围；空值仅允许用于治理类查询（audit:read 跨用户只读、管理员
+	// 视图、内部治理扫描）——业务 handler 取不到用户身份时必须拒绝
+	// 请求，不得让空值落成「不过滤」的失败开放语义。
+	UserID string // ""=不过滤（仅治理类查询允许）
+	// GrantID 非空时只返回由该 terminal grant 建立的会话（00017：撤销授权
+	// 即时断开该授权建立的全部活动会话，按它定位会话行）。空串=不过滤。
+	GrantID string // ""=不过滤
+	Limit   int    // 1..200
 }
 
 // TerminalSessionStore 是终端会话仓储。写方法不得改变已 closed 会话

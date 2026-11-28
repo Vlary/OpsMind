@@ -27,6 +27,8 @@ import { message } from '../../components/antdMessage';
 import ApprovalCommandEditor from '../../components/ApprovalCommandEditor';
 import RiskBadge from '../../components/RiskBadge';
 import CodeBlock from '../../components/CodeBlock';
+import { hasAnyPermission, PERMS } from '../../lib/rbacPermissions';
+import { usePermissions } from '../auth/useMe';
 
 import { describePhase5Failure, describeResultCode } from './phase5Codes';
 import { useApprovalDecision } from '../auth/useApprovalDecision';
@@ -38,8 +40,26 @@ import {
 
 type DiagnosisSession = components['schemas']['DiagnosisSession'];
 type Approval = components['schemas']['Approval'];
+type ApprovalExecution = components['schemas']['ApprovalExecution'];
 type FixSuggestion = components['schemas']['FixSuggestion'];
 type DiagnosisEvidence = components['schemas']['DiagnosisEvidence'];
+
+/**
+ * decide/直执行共用的 execution 结果提示（五期 sprint 3 起 exit 非 0 用
+ * warning——此前一律 success 绿色会把执行失败说成成功）。
+ */
+function executionNotice(execution: ApprovalExecution): {
+  kind: 'success' | 'warning';
+  text: string;
+} {
+  const exitText =
+    execution.exit_code === 0
+      ? '执行成功'
+      : `退出码 ${execution.exit_code}${execution.error_code ? `（${describeResultCode(execution.error_code) || execution.error_code}）` : ''}`;
+  return execution.exit_code === 0
+    ? { kind: 'success', text: `修复命令已执行：${exitText}` }
+    : { kind: 'warning', text: `修复命令执行失败：${exitText}` };
+}
 
 export interface DiagnosisDrawerProps {
   open: boolean;
@@ -74,6 +94,13 @@ export default function DiagnosisDrawer({ open, sessionId, onClose }: DiagnosisD
   // 只存内存态，关闭抽屉/刷新后 decide 入口丢失，120s TTL 后静默过期——
   // 从审批列表找回 pending 的 console 审批按 server_id 匹配恢复）。
   const session = sessionQuery.data;
+  // 审批减负批：审批列表需要 approval:read（审批者/管理员）；运维工程师
+  // 没有该权限，此前无条件轮询每次都是 403 且写一条 authz.denied 审计。
+  // 无权限时改走单条读取（GET /api/approvals/{id}——发起人对自己创建的
+  // 审批有读取例外）跟踪 fix 响应返回的那条审批状态；刷新后 id 丢失则
+  // 只保留内存态（TTL 到期自然过期，不再打列表）。
+  const permissions = usePermissions();
+  const canReadApprovals = hasAnyPermission(permissions, [PERMS.approvalsRead]);
   const pendingApprovalsQuery = useQuery({
     queryKey: qk.pendingApprovals({ status: 'pending', limit: 50 }),
     queryFn: async () => {
@@ -85,14 +112,45 @@ export default function DiagnosisDrawer({ open, sessionId, onClose }: DiagnosisD
       }
       return data?.items ?? [];
     },
-    enabled: open && sessionQuery.data?.status === 'awaiting_fix',
+    enabled: open && canReadApprovals && sessionQuery.data?.status === 'awaiting_fix',
     refetchInterval: 10_000,
   });
+  // 审批减负批（L3）：内存里有 pending 的 fix 审批时按 id 单条轮询（与
+  // 列表轮询同频 10s），他人批准/拒绝后把最新状态回填内存态。此前只对
+  // 「没有 approval:read 的发起人」启用——管理员/审批者自己发起修复时
+  // 内存态一直是「待审批」，他人处理结果无处展示。发起人对自己的审批有
+  // 读取例外（GET /api/approvals/{id}），所有发起人都可安全轮询。
+  const fixApprovalId = pendingApproval?.status === 'pending' ? pendingApproval.id : null;
+  const fixApprovalQuery = useQuery({
+    queryKey: qk.approval(fixApprovalId ?? ''),
+    queryFn: async () => {
+      const { data, error, response } = await api.GET('/api/approvals/{id}', {
+        params: { path: { id: fixApprovalId ?? '' } },
+      });
+      if (error) {
+        throw new ApiRequestError(toApiFailure(error, response));
+      }
+      return data;
+    },
+    enabled: open && fixApprovalId !== null,
+    refetchInterval: (query) => (query.state.data?.status === 'pending' ? 10_000 : false),
+  });
+  const polledFixApproval = fixApprovalQuery.data;
+  // 渲染期派生（不用 effect setState——react-hooks/set-state-in-effect）：
+  // 轮询到非 pending 终态时以服务端状态覆盖内存态；只覆盖仍处等待的同一
+  // 条审批（decide 成功后 state 已清空，不覆盖）。
+  const resolvedFixApproval: Approval | null =
+    polledFixApproval !== undefined &&
+    polledFixApproval.status !== 'pending' &&
+    pendingApproval?.id === polledFixApproval.id &&
+    pendingApproval.status === 'pending'
+      ? polledFixApproval
+      : pendingApproval;
   // 恢复逻辑改为渲染期派生：内存态优先；否则从审批列表找回该服务器
   // pending 的 console 审批（关闭抽屉/刷新后 decide 入口不丢失）。
   const serverID = session?.server_id ?? null;
   const effectiveApproval: Approval | null =
-    pendingApproval ??
+    resolvedFixApproval ??
     (serverID === null
       ? null
       : (pendingApprovalsQuery.data?.find(
@@ -122,11 +180,36 @@ export default function DiagnosisDrawer({ open, sessionId, onClose }: DiagnosisD
       // 网关缓存可能仍包 {approval, diagnosis_id} wrapper——历史上前端
       // 把 wrapper 整体当 Approval 存入，.id/.command 全 undefined，首点
       // decide 打到字面模板 URL 500 且命令区空白。
-      const approval = ((data as { approval?: Approval } | undefined)?.approval ?? data) as
-        Approval | undefined;
-      message.success('已创建修复审批，请批准或拒绝');
+      // 审批减负批（M3）：六期统一 wrapper 里 approval=null 表示门限判定
+      // 直执行（execution 非空；none/high 档需审批建议或 standard 档只读
+      // 建议）——旧 `?? data` 回退会把整个响应对象当 Approval 存入待审批
+      // 状态，随后终态提示渲染出「修复审批已过期，命令未执行」。带
+      // approval 键的响应以键值为准；无键的五期裸 Approval 才按审批兜底。
+      const raw = data as Partial<
+        Pick<components['schemas']['DiagnosisFixResult'], 'approval' | 'execution'>
+      > &
+        Partial<Approval>;
+      const approval: Approval | null = 'approval' in raw
+        ? (raw.approval ?? null)
+        : (raw as Approval);
       if (approval) {
+        message.success('已创建修复审批，请批准或拒绝');
         setPendingApproval(approval);
+        invalidate();
+        return;
+      }
+      // 直执行分支：无审批对象，按 execution 如实展示（不再宣称「已创建
+      // 修复审批」）。
+      const execution = raw.execution ?? null;
+      if (execution) {
+        const notice = executionNotice(execution);
+        if (notice.kind === 'success') {
+          message.success(notice.text);
+        } else {
+          message.warning(notice.text);
+        }
+      } else {
+        message.info('修复命令已提交服务端执行，结果以服务器状态为准');
       }
       invalidate();
     },
@@ -150,16 +233,13 @@ export default function DiagnosisDrawer({ open, sessionId, onClose }: DiagnosisD
     onSuccess: (result) => {
       const execution = result?.execution ?? null;
       if (execution) {
-        const exitText =
-          execution.exit_code === 0
-            ? '执行成功'
-            : `退出码 ${execution.exit_code}${execution.error_code ? `（${describeResultCode(execution.error_code) || execution.error_code}）` : ''}`;
         // 五期 sprint 3：退出码非 0 = 命令执行失败（如 SSH 不可达退出码
-        // 255），此前一律 message.success 绿色样式，语义误导用户以为成功。
-        if (execution.exit_code === 0) {
-          message.success(`修复命令已执行：${exitText}`);
+        // 255），warning 色而非 success——语义不再误导用户以为成功。
+        const notice = executionNotice(execution);
+        if (notice.kind === 'success') {
+          message.success(notice.text);
         } else {
-          message.warning(`修复命令执行失败：${exitText}`);
+          message.warning(notice.text);
         }
       } else {
         message.success('审批已更新');
@@ -269,6 +349,9 @@ function DiagnosisBody({
     requestedBy: pendingApproval?.requested_by ?? '',
   });
   const canApprove = decisionState === 'actions';
+  // 审批减负批：fix 端点权限从 exec:read 收紧为 exec:write（后端同批）——
+  // 无写权限的账号（如纯只读角色）不再渲染一个点击后必然 403 的按钮。
+  const canFix = hasAnyPermission(usePermissions(), [PERMS.execWrite]);
   // 六期打磨 sprint 3：修复批审批的命令查看态（审批时禁止改写）。
   const [editing, setEditing] = useState(false);
   return (
@@ -317,9 +400,47 @@ function DiagnosisBody({
         />
       ) : null}
 
-      {report ? <ReportView report={report} fixPending={fixPending} onFix={onFix} /> : null}
+      {report ? (
+        <ReportView report={report} fixPending={fixPending} canFix={canFix} onFix={onFix} />
+      ) : null}
 
-      {pendingApproval ? (
+      {pendingApproval && pendingApproval.status !== 'pending' ? (
+        // 审批减负批：发起人靠单条轮询跟踪 fix 审批的终态——他人批准即
+        // 服务端执行、拒绝/过期不再执行。此前这些状态没有展示位，等待
+        // 文案会一直挂着。审批减负批（H2）：approved 的轮询回执不携带
+        // execution（后端执行失败不回滚审批状态，结果只在 decide 响应
+        // 里）——不得用成功色宣称「服务端已执行」，改为中性口径如实
+        // 说明，执行结果以服务器状态为准。
+        <Alert
+          type={
+            pendingApproval.status === 'denied'
+              ? 'warning'
+              : 'info'
+          }
+          showIcon
+          title={
+            pendingApproval.status === 'approved'
+              ? '修复命令已被批准，服务端已尝试执行；执行结果请以服务器状态为准'
+              : pendingApproval.status === 'denied'
+                ? '修复审批已被拒绝，命令未执行'
+                : '修复审批已过期，命令未执行'
+          }
+          description={
+            <div>
+              <Typography.Paragraph style={{ marginBottom: 8 }}>
+                <span className="opsmind-admin-mono">{pendingApproval.command}</span>
+              </Typography.Paragraph>
+              {pendingApproval.note !== '' ? (
+                <Typography.Text type="secondary">
+                  审批备注：{pendingApproval.note}
+                </Typography.Text>
+              ) : null}
+            </div>
+          }
+        />
+      ) : null}
+
+      {pendingApproval && pendingApproval.status === 'pending' ? (
         <Alert
           type="warning"
           showIcon
@@ -405,10 +526,13 @@ function DiagnosisBody({
 function ReportView({
   report,
   fixPending,
+  canFix,
   onFix,
 }: {
   report: NonNullable<DiagnosisSession['report']>;
   fixPending: boolean;
+  /** fix 端点要求 exec:write（后端同批收紧）；无写权限时禁用入口。 */
+  canFix: boolean;
   onFix: (command: string) => void;
 }) {
   const severityColor: Record<string, string> = {
@@ -480,6 +604,8 @@ function ReportView({
                       size="small"
                       type="primary"
                       loading={fixPending}
+                      disabled={!canFix}
+                      title={canFix ? undefined : '需要命令执行权限（exec:write）'}
                       onClick={() => {
                         onFix(suggestion.command);
                       }}

@@ -27,7 +27,10 @@ func (d *Deps) RegisterDiagnosisRoutes(api *gin.RouterGroup) {
 	d.guard(api, http.MethodGet, "/diagnosis/sessions", authz.PermExecuteReadonly, d.handleListDiagnosis)
 	d.guard(api, http.MethodPost, "/diagnosis/sessions", authz.PermExecuteReadonly, d.handleCreateDiagnosis)
 	d.guard(api, http.MethodGet, "/diagnosis/sessions/:id", authz.PermExecuteReadonly, d.handleGetDiagnosis)
-	d.guard(api, http.MethodPost, "/diagnosis/sessions/:id/fix", authz.PermExecuteReadonly, d.handleDiagnosisFix)
+	// 审批减负批：fix 会实际执行写命令（直执行分支调 executeConsoleCommand，
+	// 审批分支创建 source=console 审批），从 exec:read 改挂 exec:write——
+	// 只读权限不应触发服务器状态变更（独立代码审查发现）。
+	d.guard(api, http.MethodPost, "/diagnosis/sessions/:id/fix", authz.PermExecuteWrite, d.handleDiagnosisFix)
 	d.guard(api, http.MethodPost, "/diagnosis/sessions/:id/complete", authz.PermExecuteReadonly, d.handleDiagnosisComplete)
 }
 
@@ -218,11 +221,14 @@ func (d *Deps) handleDiagnosisFix(c *gin.Context) {
 		d.handleStoreError(c, err, apierr.Internal)
 		return
 	}
+	// safe 级修复命令来自只读白名单分类，标记 ReadOnly=true（standard 档
+	// 只读免审依据）；其余级别取值不参与判定，保守传 false。
 	if !approvals.NeedsApproval(approvals.PolicyInput{
 		Mode:            mode,
 		AutoExecEnabled: srv.AutoExecEnabled,
 		Level:           level.Level,
 		Severity:        risk.SeverityOf(level.RuleID),
+		ReadOnly:        level.Level == risk.LevelSafe,
 	}) {
 		execution := d.executeConsoleCommand(c, srv, req.Command)
 		// 契约 2.11 约定 1：none 档「免审批、全部自动执行，仍必须落审计」

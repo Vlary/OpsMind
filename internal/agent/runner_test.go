@@ -576,8 +576,9 @@ func TestRunToolCallThenFinalAnswer(t *testing.T) {
 
 func TestRunApprovalDeniedIsFedBackToModel(t *testing.T) {
 	st := seed(false)
+	// 审批减负批起 safe 命令（ls）不再进审批，审批路径用 needs_approval 命令触发。
 	client := &fakeLLM{steps: []scriptStep{
-		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 		{events: finalEvents("command was not executed", llm.Usage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6})},
 	}}
 	ap := &fakeApprovals{waitStatus: store.ApprovalDenied}
@@ -600,7 +601,7 @@ func TestRunApprovalDeniedIsFedBackToModel(t *testing.T) {
 	if len(ssh.calls) != 0 {
 		t.Fatalf("command executed despite denial: %+v", ssh.calls)
 	}
-	if len(ap.created) != 1 || ap.created[0].Command != "ls -la" {
+	if len(ap.created) != 1 || ap.created[0].Command != "systemctl restart nginx" {
 		t.Fatalf("approvals = %+v", ap.created)
 	}
 	if len(st.toolCalls) != 1 {
@@ -895,8 +896,9 @@ func TestToolDefinitionsShape(t *testing.T) {
 
 func TestRunCancelsApprovalWhenStreamEmitFails(t *testing.T) {
 	st := seed(false)
+	// 审批减负批起 safe 命令（ls）不再进审批，审批路径用 needs_approval 命令触发。
 	client := &fakeLLM{steps: []scriptStep{
-		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 	}}
 	ap := &fakeApprovals{waitStatus: store.ApprovalApproved}
 	r, _ := newRunnerForTest(t, st, client, ap, RunnerConfig{})

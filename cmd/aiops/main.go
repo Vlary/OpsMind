@@ -71,6 +71,7 @@ func run() error {
 		"web_dir", cfg.WebDir,
 		"database", cfg.RedactedDatabaseURL(),
 	)
+	warnIfPublicOriginMissing(cfg, log)
 
 	masterKey, err := cryptox.LoadMasterKey(cfg.DataDir, cfg.MasterKeyB64)
 	if err != nil {
@@ -97,6 +98,17 @@ func run() error {
 		st.Close()
 		return derr
 	}
+	// 初始 ADMIN_PASSWORD 也须满足密码强度策略（契约 12.6），但不阻断启动：
+	// 开发/测试环境常用弱口令起库。只在用户表为空（本次启动将真正创建
+	// admin）时校验并告警——EnsureAdmin 在已有用户时直接返回、不会生成随机
+	// 密码，非空库上打「将生成随机密码」会让运维误以为密码要被改掉（升级
+	// 前设了弱口令、.env 里又留着 ADMIN_PASSWORD 的部署每次启动都会看到）。
+	adminPassword, err := adminPasswordForBootstrap(startupCtx, st, cfg.AdminPassword, log)
+	if err != nil {
+		st.Close()
+		return fmt.Errorf("check admin password: %w", err)
+	}
+	cfg.AdminPassword = adminPassword
 	if err := authSvc.EnsureAdmin(startupCtx, cfg.AdminPassword, os.Stdout); err != nil {
 		st.Close()
 		return fmt.Errorf("ensure admin: %w", err)
@@ -400,6 +412,34 @@ func version() string {
 	return "dev"
 }
 
+// adminPasswordForBootstrap 决定本次启动交给 EnsureAdmin 的 admin 密码：
+//
+//   - 用户表非空：EnsureAdmin 会直接返回、不动任何账号，跳过校验与告警，
+//     原值透传（EnsureAdmin 对非空库不使用它）；
+//   - 用户表为空（将真正创建 admin）：ADMIN_PASSWORD 满足策略则原值使用；
+//     不满足时打 warning 并返回空串——EnsureAdmin 将生成随机密码打印一次。
+//     warning 必须说清三件事：设置的密码未生效、实际密码在标准输出、可用
+//     `aiops admin reset --user admin` 恢复（README 明说该变量只在首次启动
+//     生效，运维容易误读这条告警）。
+func adminPasswordForBootstrap(ctx context.Context, st store.Store, adminPassword string, log *slog.Logger) (string, error) {
+	n, err := st.Users().Count(ctx)
+	if err != nil {
+		return "", err
+	}
+	if n > 0 {
+		return adminPassword, nil
+	}
+	if adminPassword == "" {
+		return "", nil
+	}
+	if err := auth.ValidateNewPassword(adminPassword, "admin"); err != nil {
+		log.Warn("ADMIN_PASSWORD rejected by password policy; it was not applied, a random password will be generated and printed to stdout once; recover later with `aiops admin reset --user admin`",
+			"reason", auth.PasswordInvalidMessage(err))
+		return "", nil
+	}
+	return adminPassword, nil
+}
+
 // bootstrapSecondApprover 在启动时确保存在第二个可用审批者（契约 12.3 第
 // 25 条 / 5.10）：
 //
@@ -423,12 +463,16 @@ func bootstrapSecondApprover(ctx context.Context, st store.Store, aw *audit.Writ
 	if approvers >= 2 {
 		return nil
 	}
-	created := ""
+	// invitedNew 仅在本次启动**新创建** approver（第二人真正补上）时非空：
+	// 重发邀请与「邀请仍在途」都不改变「仍只有单个启用管理员」的降级事实
+	//（账号仍未启用），必须继续落 rbac_single_admin_warning（评审 low：
+	// 此前重发分支会跳过告警，系统明明仍处于降级模式）。
+	invitedNew := ""
 	if cfg.BootstrapApproverEmail != "" && authSvc != nil && authSvc.CanDeliver() {
 		username := approverUsernameFromEmail(cfg.BootstrapApproverEmail)
-		if _, uerr := st.Users().ByUsername(ctx, username); uerr == nil {
-			log.Info("rbac_bootstrap_approver_exists", "username", username)
-		} else {
+		existing, uerr := st.Users().ByUsername(ctx, username)
+		switch {
+		case errors.Is(uerr, store.ErrNotFound):
 			raw, _, terr := auth.NewSessionToken()
 			if terr == nil {
 				hash, herr := auth.HashPassword(raw)
@@ -444,18 +488,40 @@ func bootstrapSecondApprover(ctx context.Context, st store.Store, aw *audit.Writ
 						if _, ierr := authSvc.IssueInviteTokenTx(ctx, tx, u, store.RoleApprover, "", ""); ierr != nil {
 							return ierr
 						}
-						created = u.ID
+						invitedNew = u.ID
 						return nil
 					}); cerr != nil {
 						log.Warn("rbac_bootstrap_approver_failed", "username", username, "error", cerr.Error())
 					} else {
 						log.Info("rbac_bootstrap_approver_invited", "username", username, "email", cfg.BootstrapApproverEmail)
+						// 引导建号必须写 user.create 审计（明细不含令牌）：
+						// 「谁在何时被授权进入系统」要在审计页可查——此前
+						// 引导是唯一不落审计的建号路径。引导没有 HTTP 上下文，
+						// 走 audit.Writer 异步通道（worker 随后 Start，事件
+						// 先入队缓冲不丢）。
+						enqueueBootstrapAudit(ctx, aw, audit.Event{
+							ActorType: "system", ActorID: "system",
+							Action: "user.create", ResourceType: "user", ResourceID: invitedNew,
+							Detail: map[string]any{
+								"target_user_id": invitedNew,
+								"username":       username,
+								"role":           string(store.RoleApprover),
+								"invite_pending": true,
+								"via":            "bootstrap",
+							},
+						}, log)
 					}
 				}
 			}
+		case uerr == nil:
+			// 账号已存在：已激活跳过；仍是待邀请且已无未过期邀请（首次
+			// 邀请 30 分钟过期后重启）则作废旧邀请并重新签发重发。
+			reinviteBootstrapApprover(ctx, st, aw, authSvc, username, existing, log)
+		default:
+			log.Warn("rbac_bootstrap_approver_failed", "username", username, "error", uerr.Error())
 		}
 	}
-	if created != "" {
+	if invitedNew != "" {
 		return nil
 	}
 	// 未配置/引导失败：如实写降级告警（审计页可检索）。
@@ -482,6 +548,84 @@ func bootstrapSecondApprover(ctx context.Context, st store.Store, aw *audit.Writ
 	return nil
 }
 
+// enqueueBootstrapAudit 在引导事务提交后补写审计（异步 writer，失败只记
+// 日志——引导本身已成功，审计不阻断启动）。
+func enqueueBootstrapAudit(ctx context.Context, aw *audit.Writer, ev audit.Event, log *slog.Logger) {
+	if aw == nil {
+		return
+	}
+	ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := aw.Enqueue(ctx2, ev); err != nil {
+		log.Warn("rbac_bootstrap_audit_failed", "action", ev.Action, "error", err.Error())
+	}
+}
+
+// reinviteBootstrapApprover 处理引导账号已存在的情况（契约 12.3 第 25 条）：
+//   - 已激活 → 跳过；
+//   - 未启用但已无未使用邀请（邀请被兑换后账号又被停用等）→ 跳过（那属于
+//     重置/启停流程，重新发邀请会变相重置凭据）；
+//   - 仍是待邀请状态（未启用且仍持有未使用邀请）但已无未过期的邀请 →
+//     作废旧邀请、重新签发并重发，写 user.invite_resent 审计。
+//
+// 返回被重新邀请的用户 id（未重发返回空串）。
+func reinviteBootstrapApprover(ctx context.Context, st store.Store, aw *audit.Writer,
+	authSvc *auth.Service, username string, existing store.User, log *slog.Logger) string {
+	if existing.Enabled {
+		log.Info("rbac_bootstrap_approver_exists", "username", username)
+		return ""
+	}
+	unused, uerr := st.Users().UnusedInviteToken(ctx, username)
+	if uerr != nil {
+		log.Warn("rbac_bootstrap_approver_failed", "username", username, "error", uerr.Error())
+		return ""
+	}
+	if !unused {
+		log.Info("rbac_bootstrap_approver_exists", "username", username,
+			"reason", "disabled account without an unused invite is not pending-invite state")
+		return ""
+	}
+	pending, perr := st.Users().PendingInvite(ctx, username)
+	if perr != nil {
+		log.Warn("rbac_bootstrap_approver_failed", "username", username, "error", perr.Error())
+		return ""
+	}
+	if pending {
+		// 未过期邀请仍在途：等受邀者兑换，不重复签发。
+		log.Info("rbac_bootstrap_approver_exists", "username", username,
+			"reason", "an unexpired invite is already outstanding")
+		return ""
+	}
+	role := existing.Role
+	var reinvited string
+	if cerr := st.WithTx(ctx, func(tx store.Store) error {
+		if _, rerr := tx.Users().RevokeUnusedInvites(ctx, username, time.Now().UTC()); rerr != nil {
+			return rerr
+		}
+		if _, ierr := authSvc.IssueInviteTokenTx(ctx, tx, existing, role, "", ""); ierr != nil {
+			return ierr
+		}
+		reinvited = existing.ID
+		return nil
+	}); cerr != nil {
+		log.Warn("rbac_bootstrap_approver_reinvite_failed", "username", username, "error", cerr.Error())
+		return ""
+	}
+	log.Info("rbac_bootstrap_approver_reinvited", "username", username)
+	enqueueBootstrapAudit(ctx, aw, audit.Event{
+		ActorType: "system", ActorID: "system",
+		Action: "user.invite_resent", ResourceType: "user", ResourceID: reinvited,
+		Detail: map[string]any{
+			"target_user_id": reinvited,
+			"username":       username,
+			"role":           string(role),
+			"invite_pending": true,
+			"via":            "bootstrap",
+		},
+	}, log)
+	return reinvited
+}
+
 // approverUsernameFromEmail 由邮箱生成合法 username（契约 4.1 字符集）。
 func approverUsernameFromEmail(email string) string {
 	base := strings.ToLower(strings.TrimSpace(email))
@@ -505,6 +649,15 @@ func approverUsernameFromEmail(email string) string {
 		s = s[:64]
 	}
 	return s
+}
+
+// warnIfPublicOriginMissing 在 AIOPS_PUBLIC_ORIGIN 未配置时打 warning：
+// 邀请/重置链接以它为前缀，缺失时只能是相对路径，邮件里的链接无法在
+// 浏览器直接打开。只警告不阻断启动——HTTP 服务本身不依赖该变量。
+func warnIfPublicOriginMissing(cfg *config.Config, log *slog.Logger) {
+	if cfg.PublicOrigin == "" {
+		log.Warn("AIOPS_PUBLIC_ORIGIN is not set; invite/reset links will be incomplete or unusable（邀请与重置链接将不可用/不完整）")
+	}
 }
 
 // configureTokenDelivery 按配置注入 invite/reset token 投递通道。

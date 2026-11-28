@@ -5,20 +5,27 @@ import { describe, expect, it } from 'vitest';
 // 「该服务器已有活动 RDP 会话（server already has an active rdp
 // session）」；终端同场景已有收尾时序解释（describeTermCreateFailure），
 // RDP 未对齐——断开后秒点「新建会话」的用户拿到无引导的报错。
+// 00017：错误体带 holder_display_name 时点名占用者；授权无消费概念。
 import { makeFailure } from '../../../components/admin/apiError';
 import { describeRdpCreateFailure } from '../RdpPage';
 
 describe('describeRdpCreateFailure（RDP_SESSION_EXISTS 场景化文案）', () => {
-  it('解释收尾时序并说明授权未被消耗（对齐终端文案）', () => {
+  it('解释收尾时序（00017 起授权无消费概念，不再提授权未被消耗）', () => {
     const text = describeRdpCreateFailure(
       makeFailure('RDP_SESSION_EXISTS', 'server already has an active rdp session'),
     );
     expect(text).toContain('已有活动 RDP 会话');
     expect(text).toContain('若您刚断开上一会话');
     expect(text).toContain('收尾');
-    // 第 4 轮走查 medium：409 不再消费 grant，文案不得引导到必然 403 的重试。
-    expect(text).toContain('本次授权未被消耗');
-    expect(text).toContain('无需重新申请');
+    expect(text).not.toContain('本次授权未被消耗');
+  });
+
+  it('带占用者显示名时点名（00017：details.holder_display_name）', () => {
+    const failure = makeFailure('RDP_SESSION_EXISTS', 'server already has an active rdp session');
+    failure.details = { holder_display_name: '李四' };
+    const text = describeRdpCreateFailure(failure);
+    expect(text).toContain('正由 李四 使用');
+    expect(text).not.toContain('已有活动 RDP 会话');
   });
 
   it('其他错误码回落通用映射（保留底层原因拼接）', () => {

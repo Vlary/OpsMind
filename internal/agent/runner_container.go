@@ -290,11 +290,14 @@ func (r *Runner) runContainerAction(ctx context.Context, conv store.Conversation
 	// 分级写死（契约 7.2）；动作集封闭，forbidden 不存在于此工具。
 	// CONTAINER_CHANGE 归 high（7.3E：容器变更面）。
 	riskLevel := containerRiskLevel(action)
+	// start 虽归 safe 但改变容器状态（非只读）：ReadOnly 恒 false，标准档
+	// 的只读免审不适用于它——auto_exec 关闭时仍进审批（审批减负批修订）。
 	needsApproval := approvals.NeedsApproval(approvals.PolicyInput{
 		Mode:            approvalMode,
 		AutoExecEnabled: srv.AutoExecEnabled,
 		Level:           risk.Level(riskLevel),
 		Severity:        risk.SeverityOf(ruleContainerChange),
+		ReadOnly:        false,
 	})
 
 	approvalID := ""
@@ -426,8 +429,9 @@ func (r *Runner) auditContainerAction(ctx context.Context, conversationID, serve
 	r.auditEvent(ctx, "container.action", "model", conversationActor(conversationID), "server", serverID, &conversationID, &serverID, detail)
 }
 
-// containerRiskLevel 返回容器动作的风险级别（契约 7.2：start=safe；
-// stop/restart=needs_approval；动作集封闭，forbidden 不存在于此工具）。
+// containerRiskLevel 返回容器动作的风险级别（契约 7.2：start=safe 但非
+// 只读——只读免审不适用；stop/restart=needs_approval；动作集封闭，
+// forbidden 不存在于此工具）。
 func containerRiskLevel(action containerx.Action) string {
 	if action == containerx.ActionStart {
 		return "safe"

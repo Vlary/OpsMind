@@ -779,9 +779,10 @@ func TestRunDBQueryMatrix(t *testing.T) {
 
 func TestRunApprovalWaitFailure(t *testing.T) {
 	st := seed(false)
+	// 审批减负批起 safe 命令（ls）不再进审批，审批路径用 needs_approval 命令触发。
 	ap := &errApprovals{waitErr: errors.New("waiter stopped")}
 	client := &fakeLLM{steps: []scriptStep{
-		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 		{events: finalEvents("approval wait broke", llm.Usage{})},
 	}}
 	r := newRunner(st, &hostKeySSH{}, nil, ap, client)
@@ -802,9 +803,10 @@ func TestRunApprovalWaitFailure(t *testing.T) {
 
 func TestRunApprovalExpiredTimesOut(t *testing.T) {
 	st := seed(false)
+	// 审批减负批起 safe 命令（ls）不再进审批，审批路径用 needs_approval 命令触发。
 	ap := &fakeApprovals{waitStatus: store.ApprovalExpired}
 	client := &fakeLLM{steps: []scriptStep{
-		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 		{events: finalEvents("approval expired", llm.Usage{})},
 	}}
 	r, _ := newRunnerForTest(t, st, client, ap, RunnerConfig{})
@@ -842,6 +844,7 @@ func TestRunToolResultDurationExcludesApprovalWait(t *testing.T) {
 
 	t.Run("expired 审批等待 45s 不计入耗时", func(t *testing.T) {
 		st := seed(false)
+		// 审批减负批起 safe 命令（ls）不再进审批，审批路径用 needs_approval 命令触发。
 		now := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 		clock := func() time.Time { return now }
 		ap := &fakeApprovals{
@@ -851,7 +854,7 @@ func TestRunToolResultDurationExcludesApprovalWait(t *testing.T) {
 		r := NewRunner(st, nil, &fakeSSH{}, nil, nil, nil, nil,
 			RunnerConfig{StreamMaxDuration: time.Minute}, clock, testLogger())
 		r.SetLLMClient(&fakeLLM{steps: []scriptStep{
-			{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+			{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 			{events: finalEvents("approval expired", llm.Usage{})},
 		}})
 		r.SetApprovalService(ap)
@@ -868,6 +871,7 @@ func TestRunToolResultDurationExcludesApprovalWait(t *testing.T) {
 
 	t.Run("approved 等待 45s 后执行 300ms 只计执行段", func(t *testing.T) {
 		st := seed(false)
+		// 审批减负批起 safe 命令（ls）不再进审批，审批路径用 needs_approval 命令触发。
 		now := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 		clock := func() time.Time { return now }
 		ap := &fakeApprovals{
@@ -878,7 +882,7 @@ func TestRunToolResultDurationExcludesApprovalWait(t *testing.T) {
 		r := NewRunner(st, nil, sshExec, nil, nil, nil, nil,
 			RunnerConfig{StreamMaxDuration: time.Minute}, clock, testLogger())
 		r.SetLLMClient(&fakeLLM{steps: []scriptStep{
-			{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+			{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 			{events: finalEvents("done", llm.Usage{})},
 		}})
 		r.SetApprovalService(ap)
@@ -926,8 +930,9 @@ func TestRunToolResultDurationExcludesApprovalWait(t *testing.T) {
 
 func TestRunApprovalServiceMissing(t *testing.T) {
 	st := seed(false)
+	// needs_approval 命令（审批减负批起 safe 命令不再要求审批服务）。
 	client := &fakeLLM{steps: []scriptStep{
-		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"ls -la"}`)},
+		{events: toolCallEvents(ToolSSHExec, `{"server_id":"s1","command":"systemctl restart nginx"}`)},
 		{events: finalEvents("no approval service", llm.Usage{})},
 	}}
 	r := newRunner(st, &hostKeySSH{}, nil, nil, client) // approvals == nil

@@ -72,8 +72,9 @@ test('终端页能打开并出现终端与断开按钮（真链路）', async ({
   await expect(page.getByText('● 录制中')).toBeVisible();
   await expect(page.getByText(/时长 \d{1,2}:\d{2}/)).toBeVisible();
 
-  // 会话列表出现该活动会话（进行中）。
-  const rows = page.locator('.ant-table-row');
+  // 会话列表出现该活动会话（进行中）。限定到会话列表表格：管理员在本页
+  // 还有「授权管理」表格，行内同样出现服务器名。
+  const rows = page.getByTestId('term-session-list').locator('.ant-table-row');
   const row = rows.filter({ hasText: name }).first();
   await expect(row).toBeVisible();
   await expect(row).toContainText('进行中');

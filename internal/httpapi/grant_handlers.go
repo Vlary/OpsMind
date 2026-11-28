@@ -1,17 +1,22 @@
-// 00012：JIT 终端/RDP 单次 grant（契约 12.3 第 12 条 / 12.4 第 4 条）。
+// 00012/00017：JIT 终端/RDP 授权（契约 12.3 第 12 条 / 12.4 第 4 条）。
 //
 // 流程：POST /api/term|rdp/grants 创建 source=terminal 审批（grant_kind +
-// 30 分钟 grant 有效期）→ 有 approval:decide 的他人经
-// POST /api/approvals/:id/decide 批准 → POST /api/term|rdp/sessions 携带
-// grant_id，在创建会话前原子消费（approved + 未消费 + 未过期 +
-// requested_by=本人 + server_id/grant_kind 匹配）。
+// 30 分钟审批窗口 + 必填 reason）→ 有 approval:decide 的他人经
+// POST /api/approvals/:id/decide 批准 → 授权永久可用（00017：不再单次消费，
+// 新批准的授权 grant_expires_at=NULL），直到管理员撤销
+// （DELETE /api/term|rdp/grants/:id，撤销即时关闭该授权建立的活动会话）
+// 或账号收敛（停用/改角色/重置密码）。
+// 开会话时服务端按「用户 + 服务器 + grant_kind」查找有效授权，找不到即
+// 403 TERMINAL_APPROVAL_REQUIRED（fail-closed）。
 package httpapi
 
 import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -23,11 +28,19 @@ import (
 	"aiops/internal/store"
 )
 
-// terminalGrantTTL 是 grant 的有效期（契约 12.5：now()+30m）。
+// terminalGrantTTL 是 grant 审批窗口（契约 12.5：pending 行 now()+30m 未被
+// 批准即作废）。00017 起它与授权有效期无关——批准后的授权永久可用。
 const terminalGrantTTL = 30 * time.Minute
+
+// grantReasonMax 是申请理由的长度上限（去掉首尾空白后 1..500 字），
+// 随 00017 的必填要求一起落审批记录（approvals.reason）。
+const grantReasonMax = 500
 
 type grantCreateRequest struct {
 	ServerID string `json:"server_id"`
+	// Reason 是申请理由（00017 起必填）：审批者据此判断是否放行，落
+	// approvals.reason 并经审批详情接口返回。
+	Reason string `json:"reason"`
 }
 
 func (d *Deps) handleCreateTermGrant(c *gin.Context) {
@@ -51,6 +64,13 @@ func (d *Deps) createTerminalGrant(c *gin.Context, kind string) {
 		writeAPIError(c, http.StatusBadRequest, apierr.ValidationFailed, "server_id must be a uuid")
 		return
 	}
+	reason := strings.TrimSpace(req.Reason)
+	// 与仓库其余文本字段同口径：按 rune 计数（中文 1 字=1）。
+	if reason == "" || utf8.RuneCountInString(reason) > grantReasonMax {
+		writeAPIError(c, http.StatusBadRequest, apierr.ValidationFailed,
+			"reason must be 1 to 500 characters")
+		return
+	}
 	server, err := d.Store.Servers().Get(c.Request.Context(), req.ServerID)
 	if err != nil {
 		d.handleStoreError(c, err, apierr.ServerNotFound)
@@ -71,20 +91,36 @@ func (d *Deps) createTerminalGrant(c *gin.Context, kind string) {
 	}
 	grantKind := kind
 	serverID := server.ID
+	// 00017：同一用户对同一服务器的同一类型已有有效授权时不接受重复申请
+	// （授权永久可用，重复申请只会给审批队列制造噪音）——409 说明已有授权。
+	grants := store.GrantStoreOf(d.Store)
+	if grants != nil {
+		if _, gerr := grants.ConsumeGrant(c.Request.Context(), store.ConsumeGrantParams{
+			UserID:    user.ID,
+			ServerID:  serverID,
+			GrantKind: grantKind,
+			Now:       d.Clock().UTC(),
+		}); gerr == nil {
+			writeAPIError(c, http.StatusConflict, apierr.Conflict,
+				"an approved "+kind+" grant for this server is already active")
+			return
+		}
+	}
+	// GrantExpiresAt 不再设置（00017：新批准的授权永久可用）；expires 只
+	// 是 pending 行的审批窗口，30 分钟内未被批准即作废。
 	expires := d.Clock().UTC().Add(terminalGrantTTL)
 	ap, err := d.Approvals.Create(c.Request.Context(), approvals.CreateRequest{
-		Source:         "terminal",
-		ServerID:       &serverID,
-		ServerName:     server.Name,
-		Command:        "",
-		RiskLevel:      "safe",
-		Reason:         "jit " + kind + " grant",
-		ApprovalMode:   string(store.ApprovalModeStandard),
-		RequestID:      c.GetString("request_id"),
-		RequestedBy:    user.ID,
-		GrantKind:      &grantKind,
-		GrantExpiresAt: &expires,
-		ExpiresAt:      expires,
+		Source:       "terminal",
+		ServerID:     &serverID,
+		ServerName:   server.Name,
+		Command:      "",
+		RiskLevel:    "safe",
+		Reason:       reason,
+		ApprovalMode: string(store.ApprovalModeStandard),
+		RequestID:    c.GetString("request_id"),
+		RequestedBy:  user.ID,
+		GrantKind:    &grantKind,
+		ExpiresAt:    expires,
 	})
 	if err != nil {
 		d.logHandlerError(c, "create terminal grant failed", err)
@@ -94,42 +130,43 @@ func (d *Deps) createTerminalGrant(c *gin.Context, kind string) {
 	c.JSON(http.StatusAccepted, gin.H{
 		"approval": ap,
 		"grant": gin.H{
-			"approval_id":      ap.ID,
-			"grant_kind":       kind,
-			"server_id":        server.ID,
-			"grant_expires_at": expires,
+			"approval_id": ap.ID,
+			"grant_kind":  kind,
+			"server_id":   server.ID,
 		},
 	})
 }
 
-// terminalGrantReleaseTimeout 是回滚消费的 DB 操作上限（客户端断开后仍要
-// 尽力释放，避免授权因一次失败的 Open 永久不可用）。
-const terminalGrantReleaseTimeout = 3 * time.Second
-
 // terminalGrantAuditDetail 是 grant 生命周期审计的 detail（契约 9.7 口径）。
-func terminalGrantAuditDetail(ap store.Approval, kind string, at time.Time) map[string]any {
+// 00017 起授权不被消费，detail 不再有 consumed_at；sessionID 非空表示
+// 「本次会话依据此授权」（terminal.grant_consumed 只在会话成功建立后写，
+// 避免 429/409 时出现没有对应 session.start 的消费审计）。
+func terminalGrantAuditDetail(ap store.Approval, kind, sessionID string) map[string]any {
 	detail := map[string]any{
 		"approval_id":  ap.ID,
 		"grant_kind":   kind,
 		"requested_by": ap.RequestedBy,
 	}
+	if sessionID != "" {
+		detail["session_id"] = sessionID
+	}
 	if ap.ServerID != nil {
 		detail["server_id"] = *ap.ServerID
-	}
-	if ap.ConsumedAt != nil {
-		detail["consumed_at"] = ap.ConsumedAt.UTC().Format(time.RFC3339)
-	} else if !at.IsZero() {
-		detail["consumed_at"] = at.UTC().Format(time.RFC3339)
 	}
 	return detail
 }
 
-// consumeTerminalGrant 校验并单次消费 grant；失败已写响应并返回 false。
-// 成功返回被消费的审批行（ConsumedAt 非空），供调用方在会话 Open 失败时
-// 回滚（第 4 轮走查 medium：此前消费先于 Open，409 会白白烧掉授权）。
-func (d *Deps) consumeTerminalGrant(c *gin.Context, grantID, serverID, kind string) (store.Approval, bool) {
-	// grantID 为空表示消费该用户在该服务器上最新一条已批准 grant；
-	// 非空时必须是合法 uuid（前端申请-审批后可直接开会话）。
+// lookupTerminalGrant 查找当前用户对目标服务器与类型的一条有效授权
+// （00017：approved + 未撤销 + 未过期 + requested_by=本人 + server_id 匹配），
+// 找不到已写 403 响应并返回 false。grantID 是旧前端的兼容参数：带上时按
+// id 精确查找（归属校验不变），不带时取最新批准的一条；两者都不再「消费」。
+//
+// terminal.grant_consumed 审计不在这里写：授权查找成功不代表会话建立
+// （随后可能 429 全局上限/409 冲突），消费审计由调用方在会话行成功建立
+// 之后补写（auditGrantConsumed），保证审计里每条「消费授权」都有对应的
+// session.start。
+func (d *Deps) lookupTerminalGrant(c *gin.Context, grantID, serverID, kind string) (store.Approval, bool) {
+	// grantID 非空时必须是合法 uuid，否则按无授权处理（fail-closed）。
 	if grantID != "" {
 		if _, err := uuid.Parse(grantID); err != nil {
 			writeErrorStatus(c, http.StatusForbidden, "TERMINAL_APPROVAL_REQUIRED",
@@ -144,61 +181,15 @@ func (d *Deps) consumeTerminalGrant(c *gin.Context, grantID, serverID, kind stri
 		return store.Approval{}, false
 	}
 	user, _ := userFromContext(c)
-	now := d.Clock().UTC()
-	// 消费与 terminal.grant_consumed 审计在同一事务内提交（契约 12.3 第 19
-	// 条）：消费成功但进程在入队前崩溃不再丢这条审计。ConsumeGrant 自身是
-	// 单条 CAS UPDATE，放进事务后语义不变。
-	var ap store.Approval
-	outboxUsed := false
-	consume := func(tx store.Store) error {
-		txGrants := store.GrantStoreOf(tx)
-		if txGrants == nil {
-			return store.ErrGrantUnavailable
-		}
-		consumed, cerr := txGrants.ConsumeGrant(c.Request.Context(), store.ConsumeGrantParams{
-			ApprovalID: grantID,
-			UserID:     user.ID,
-			ServerID:   serverID,
-			GrantKind:  kind,
-			Now:        now,
-		})
-		if cerr != nil {
-			return cerr
-		}
-		ap = consumed
-		sid := serverID
-		used, aerr := d.auditInTxCtx(c, tx, audit.Event{
-			ActorType:    "user",
-			ActorID:      user.ID,
-			Action:       "terminal.grant_consumed",
-			ResourceType: "approval",
-			ResourceID:   consumed.ID,
-			ServerID:     &sid,
-			Detail:       terminalGrantAuditDetail(consumed, kind, now),
-		})
-		outboxUsed = used
-		return aerr
-	}
-	var err error
-	if store.OutboxOf(d.Store) != nil {
-		err = d.Store.WithTx(c.Request.Context(), consume)
-	} else {
-		err = consume(d.Store)
-	}
+	ap, err := grants.ConsumeGrant(c.Request.Context(), store.ConsumeGrantParams{
+		ApprovalID: grantID,
+		UserID:     user.ID,
+		ServerID:   serverID,
+		GrantKind:  kind,
+		Now:        d.Clock().UTC(),
+	})
 	switch {
 	case err == nil:
-		if !outboxUsed {
-			sid := serverID
-			d.auditEnqueue(c, audit.Event{
-				ActorType:    "user",
-				ActorID:      user.ID,
-				Action:       "terminal.grant_consumed",
-				ResourceType: "approval",
-				ResourceID:   ap.ID,
-				ServerID:     &sid,
-				Detail:       terminalGrantAuditDetail(ap, kind, now),
-			})
-		}
 		return ap, true
 	case errors.Is(err, store.ErrGrantKindMismatch):
 		writeErrorStatus(c, http.StatusForbidden, "TERMINAL_GRANT_KIND_MISMATCH",
@@ -209,133 +200,54 @@ func (d *Deps) consumeTerminalGrant(c *gin.Context, grantID, serverID, kind stri
 			"an approved terminal grant is required")
 		return store.Approval{}, false
 	default:
-		d.logHandlerError(c, "consume terminal grant failed", err)
+		d.logHandlerError(c, "lookup terminal grant failed", err)
 		writeError(c, apierr.Internal, "internal server error")
 		return store.Approval{}, false
 	}
 }
 
-// releaseTerminalGrant 回滚本次请求刚消费、但因会话 Open 失败而未使用的
-// 授权（第 4 轮走查 medium）：清空 consumed_at 并写 terminal.grant_released
-// 审计，授权保留可重试，避免运维为了一个「已有活动会话」的 409 重新找
-// 审批人。使用独立超时 ctx（客户端断开也要尽力释放）。
-//
-// 回滚失败只记日志/不回滚响应：授权保持已消费是安全方向（fail-closed），
-// 但审计里要能看出这次消费没有被会话使用。
-func (d *Deps) releaseTerminalGrant(c *gin.Context, ap store.Approval, kind string) {
+// auditGrantConsumed 在会话行成功建立之后写 terminal.grant_consumed 审计
+// （动作名保留，语义是「本次会话依据此授权」）：会话行落 grant_id、审计
+// detail 带 session_id，审计页可直接回答「谁在哪台服务器上用了哪条授权、
+// 何时」（契约 12.3 第 12 条）。
+func (d *Deps) auditGrantConsumed(c *gin.Context, ap store.Approval, kind, sessionID string) {
 	user, _ := userFromContext(c)
-	d.releaseTerminalGrantForUser(c, ap, kind, user.ID)
+	sid := derefServerID(ap.ServerID)
+	d.auditEnqueue(c, audit.Event{
+		ActorType:    "user",
+		ActorID:      user.ID,
+		Action:       "terminal.grant_consumed",
+		ResourceType: "approval",
+		ResourceID:   ap.ID,
+		ServerID:     &sid,
+		Detail:       terminalGrantAuditDetail(ap, kind, sessionID),
+	})
 }
 
-// releaseTerminalGrantByID 用于 WS 拨号失败路径（第 10 轮走查 medium）：
-// WS handler 自行完成 Cookie 鉴权，gin 上下文没有 requireAuth 注入的 user；
-// 会话行持久化了本次消费的 approval id，这里用独立超时 ctx 读回审批行
-// （取得 consumed_at）再走与同步 Open 失败相同的回滚 + 审计事务。
-//
-// 读/回滚失败只记日志：授权保持已消费是安全方向（fail-closed），但审计员
-// 可从日志与缺失的 terminal.grant_released 看出本次消费未被会话使用。
-func (d *Deps) releaseTerminalGrantByID(c *gin.Context, approvalID, userID, kind string) {
-	if approvalID == "" || d.Store == nil || d.Store.Approvals() == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), terminalGrantReleaseTimeout)
-	defer cancel()
-	ap, err := d.Store.Approvals().Get(ctx, approvalID)
-	if err != nil {
-		d.logHandlerError(c, "load consumed terminal grant failed", err)
-		return
-	}
-	d.releaseTerminalGrantForUser(c, ap, kind, userID)
-}
-
-// releaseTerminalGrantForUser 是回滚的公共实现；userID 是已鉴权发起人
-// （ReleaseGrant 在 SQL 内 CAS requested_by，传错只会释放失败）。
-func (d *Deps) releaseTerminalGrantForUser(c *gin.Context, ap store.Approval, kind, userID string) {
-	if ap.ID == "" || ap.ConsumedAt == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), terminalGrantReleaseTimeout)
-	defer cancel()
-	var released store.Approval
-	outboxUsed := false
-	release := func(tx store.Store) error {
-		txGrants := store.GrantStoreOf(tx)
-		if txGrants == nil {
-			return store.ErrGrantUnavailable
-		}
-		row, rerr := txGrants.ReleaseGrant(ctx, store.ReleaseGrantParams{
-			ApprovalID: ap.ID,
-			UserID:     userID,
-			ConsumedAt: *ap.ConsumedAt,
-		})
-		if rerr != nil {
-			return rerr
-		}
-		released = row
-		var sid *string
-		if ap.ServerID != nil {
-			value := *ap.ServerID
-			sid = &value
-		}
-		used, aerr := d.auditInTx(ctx, tx, audit.Event{
-			ActorType:    "user",
-			ActorID:      userID,
-			Action:       "terminal.grant_released",
-			ResourceType: "approval",
-			ResourceID:   ap.ID,
-			ServerID:     sid,
-			RequestID:    c.GetString("request_id"),
-			IP:           d.requestIP(c),
-			Detail:       terminalGrantAuditDetail(ap, kind, time.Time{}),
-		})
-		outboxUsed = used
-		return aerr
-	}
-	var err error
-	if store.OutboxOf(d.Store) != nil {
-		err = d.Store.WithTx(ctx, release)
-	} else {
-		err = release(d.Store)
-	}
-	if err != nil {
-		d.logHandlerError(c, "release terminal grant failed", err)
-		return
-	}
-	if !outboxUsed && d.Audit != nil {
-		// 客户端可能已断开：用独立的 ctx 投递进程内审计（与 outbox 路径
-		// 同 payload），避免「状态回滚了但审计丢在断开的请求 ctx 上」。
-		_ = d.Audit.Enqueue(ctx, audit.Event{
-			ActorType:    "user",
-			ActorID:      userID,
-			Action:       "terminal.grant_released",
-			ResourceType: "approval",
-			ResourceID:   released.ID,
-			RequestID:    c.GetString("request_id"),
-			IP:           d.requestIP(c),
-			Detail:       terminalGrantAuditDetail(ap, kind, time.Time{}),
-		})
-	}
-}
-
-// availableGrantPage 是「本人可用 JIT 授权」响应（第 2 轮走查 low）：
-// 发起人打开终端/桌面前先看到已批准、未消费、未过期的 grant。
+// availableGrantPage 是「可用 JIT 授权」响应（第 2 轮走查 low）：发起人
+// 打开终端/桌面前先看到已批准、未撤销、未过期的授权；管理员（user:write）
+// 看到全部用户的有效授权（00017）。管理员分支附 total（满足条件的总数）
+// 与 next_cursor（翻页游标，空=没有更多页）——授权持续累积，单页 200 条
+// 上限必须能翻页治理。
 type availableGrantPage struct {
-	Items []store.Approval `json:"items"`
-	Count int              `json:"count"`
+	Items      []store.Approval `json:"items"`
+	Count      int              `json:"count"`
+	Total      int64            `json:"total"`
+	NextCursor string           `json:"next_cursor,omitempty"`
 }
 
-// handleListTermGrants 返回当前用户可用的 term 授权。
 func (d *Deps) handleListTermGrants(c *gin.Context) {
 	d.listAvailableGrants(c, "term")
 }
 
-// handleListRdpGrants 返回当前用户可用的 rdp 授权。
 func (d *Deps) handleListRdpGrants(c *gin.Context) {
 	d.listAvailableGrants(c, "rdp")
 }
 
-// listAvailableGrants 只返回 requested_by=当前用户的 approved 且未消费、
-// 未过期的 grant。他人授权即便 audit:read 也不可见（授权是个人凭据）。
+// listAvailableGrants 返回有效授权：普通用户只看到本人授权（他人授权即便
+// audit:read 也不可见——授权是个人凭据）；管理员（user:write）返回全部
+// 用户的有效授权，供撤销前核对影响面（00017），支持 requested_by 过滤与
+// cursor 翻页。
 //
 // 有界：limit 1..200（缺省 50），store 单页上限同值，不逐条二次查询。
 func (d *Deps) listAvailableGrants(c *gin.Context, kind string) {
@@ -351,18 +263,55 @@ func (d *Deps) listAvailableGrants(c *gin.Context, kind string) {
 		writeError(c, apierr.AuthRequired, "authentication required")
 		return
 	}
+	adminView := authz.Allowed(c, authz.PermUsersWrite)
+	params := store.ListAvailableGrantsParams{
+		UserID:    user.ID,
+		GrantKind: kind,
+		Now:       d.Clock().UTC(),
+		Limit:     limit,
+	}
+	if adminView {
+		// 管理员视图：UserID 置空 → ListAllGrants 不按发起人过滤；
+		// requested_by 查询参数非空时按发起人过滤（治理视图按人核对）。
+		params.UserID = ""
+		if raw := c.Query("requested_by"); raw != "" {
+			if _, err := uuid.Parse(raw); err != nil {
+				writeAPIError(c, http.StatusBadRequest, apierr.ValidationFailed, "requested_by must be a uuid")
+				return
+			}
+			params.RequestedBy = raw
+		}
+		params.Cursor = c.Query("cursor")
+	}
 	grants := store.GrantStoreOf(d.Store)
 	if grants == nil {
 		writeErrorStatus(c, http.StatusServiceUnavailable, apierr.ServiceUnavailable,
 			"terminal grant store unavailable")
 		return
 	}
-	items, err := grants.ListAvailableGrants(c.Request.Context(), store.ListAvailableGrantsParams{
-		UserID:    user.ID,
-		GrantKind: kind,
-		Now:       d.Clock().UTC(),
-		Limit:     limit,
-	})
+	// 存储不支持管理员全量列表时按 503 失败关闭：400 会误导调用方以为是
+	// 请求参数问题，实际是后端能力缺失。
+	if adminView && store.GrantAdminStoreOf(d.Store) == nil {
+		writeErrorStatus(c, http.StatusServiceUnavailable, apierr.ServiceUnavailable,
+			"terminal grant admin view unavailable")
+		return
+	}
+	if adminView {
+		page, err := store.GrantAdminStoreOf(d.Store).ListAllGrants(c.Request.Context(), params)
+		if err != nil {
+			d.handleStoreError(c, err, apierr.NotFound)
+			return
+		}
+		if page.Items == nil {
+			page.Items = []store.Approval{}
+		}
+		c.JSON(http.StatusOK, availableGrantPage{
+			Items: page.Items, Count: len(page.Items),
+			Total: page.Total, NextCursor: page.NextCursor,
+		})
+		return
+	}
+	items, err := grants.ListAvailableGrants(c.Request.Context(), params)
 	if err != nil {
 		d.handleStoreError(c, err, apierr.NotFound)
 		return
@@ -370,5 +319,147 @@ func (d *Deps) listAvailableGrants(c *gin.Context, kind string) {
 	if items == nil {
 		items = []store.Approval{}
 	}
-	c.JSON(http.StatusOK, availableGrantPage{Items: items, Count: len(items)})
+	c.JSON(http.StatusOK, availableGrantPage{Items: items, Count: len(items), Total: int64(len(items))})
+}
+
+// handleRevokeTermGrant / handleRevokeRdpGrant：管理员撤销一条授权
+// （00017，DELETE /api/term|rdp/grants/:id，user:write 由路由守卫强制）。
+func (d *Deps) handleRevokeTermGrant(c *gin.Context) {
+	d.revokeTerminalGrant(c, "term")
+}
+
+func (d *Deps) handleRevokeRdpGrant(c *gin.Context) {
+	d.revokeTerminalGrant(c, "rdp")
+}
+
+// revokeTerminalGrant 撤销一条 source=terminal 的 approved 授权并把
+// terminal.grant_revoked 审计与撤销同一事务提交（契约 12.3 第 19 条：
+// 「授权失效了但没有审计」视为缺陷——撤销后授权立即不可用，审计员必须能
+// 回答「谁、何时、撤了哪条」）。grant_kind 取自 URL 路径（term|rdp 端点），
+// 与授权行的 grant_kind 不匹配按「不存在」处理（404、不写审计——跨类型
+// 撤销不得改写他人类型的授权，审计的 grant_kind 一律取授权行上的真实值）。
+// 撤销事务提交后立即关闭该授权建立的全部活动终端/RDP 会话（即时生效）。
+func (d *Deps) revokeTerminalGrant(c *gin.Context, kind string) {
+	if !d.requireStore(c) {
+		return
+	}
+	id := c.Param("id")
+	if _, err := uuid.Parse(id); err != nil {
+		writeAPIError(c, http.StatusBadRequest, apierr.ValidationFailed, "id must be a uuid")
+		return
+	}
+	admins := store.GrantAdminStoreOf(d.Store)
+	if admins == nil {
+		writeErrorStatus(c, http.StatusServiceUnavailable, apierr.ServiceUnavailable,
+			"terminal grant store unavailable")
+		return
+	}
+	user, ok := userFromContext(c)
+	if !ok {
+		writeError(c, apierr.AuthRequired, "authentication required")
+		return
+	}
+	now := d.Clock().UTC()
+	var revoked store.Approval
+	outboxUsed := false
+	revokeAuditDetail := func(row store.Approval) map[string]any {
+		return map[string]any{
+			"approval_id":  row.ID,
+			"grant_kind":   grantKindOf(row.GrantKind),
+			"server_id":    derefServerID(row.ServerID),
+			"requested_by": row.RequestedBy,
+			"revoked_by":   user.ID,
+			"revoked_at":   now.UTC().Format(time.RFC3339),
+		}
+	}
+	revoke := func(tx store.Store) error {
+		txAdmins := store.GrantAdminStoreOf(tx)
+		if txAdmins == nil {
+			return store.ErrGrantUnavailable
+		}
+		row, rerr := txAdmins.RevokeGrant(c.Request.Context(), store.RevokeGrantParams{
+			ApprovalID: id,
+			GrantKind:  kind,
+			RevokedBy:  user.ID,
+			Now:        now,
+		})
+		if rerr != nil {
+			return rerr
+		}
+		revoked = row
+		var sid *string
+		if row.ServerID != nil {
+			value := *row.ServerID
+			sid = &value
+		}
+		used, aerr := d.auditInTxCtx(c, tx, audit.Event{
+			ActorType:    "user",
+			ActorID:      user.ID,
+			Action:       "terminal.grant_revoked",
+			ResourceType: "approval",
+			ResourceID:   row.ID,
+			ServerID:     sid,
+			Detail:       revokeAuditDetail(row),
+		})
+		outboxUsed = used
+		return aerr
+	}
+	var err error
+	if store.OutboxOf(d.Store) != nil {
+		err = d.Store.WithTx(c.Request.Context(), revoke)
+	} else {
+		err = revoke(d.Store)
+	}
+	switch {
+	case err == nil:
+		if !outboxUsed {
+			// 无 outbox 能力的存储（内存 fake/骨架）：回落进程内审计，
+			// 与撤销同口径（同 payload），保证单测也能断言审计字段。
+			sid := derefServerID(revoked.ServerID)
+			d.auditEnqueue(c, audit.Event{
+				ActorType:    "user",
+				ActorID:      user.ID,
+				Action:       "terminal.grant_revoked",
+				ResourceType: "approval",
+				ResourceID:   revoked.ID,
+				ServerID:     &sid,
+				Detail:       revokeAuditDetail(revoked),
+			})
+		}
+		// 撤销即时生效：提交后关闭该授权建立的全部活动终端/RDP 会话
+		//（含「撤销前已通过授权查找、提交后才建行」的竞态会话——
+		// CloseByGrant 以 DB 活动行为准）。
+		d.closeSessionsByGrant(c.Request.Context(), revoked.ID)
+		c.Status(http.StatusNoContent)
+	case errors.Is(err, store.ErrGrantUnavailable), errors.Is(err, store.ErrNotFound):
+		// 行不存在、未批准、已撤销或类型不匹配：统一 404（不泄露状态细节）。
+		writeAPIError(c, http.StatusNotFound, apierr.NotFound, "grant not found")
+	default:
+		d.logHandlerError(c, "revoke terminal grant failed", err)
+		writeError(c, apierr.Internal, "internal server error")
+	}
+}
+
+// closeSessionsByGrant 关闭由某条授权建立的全部活动终端/RDP 会话（00017
+// 撤销即时生效；termx/rdpx 缺失时跳过——骨架部署本就开不了会话）。
+func (d *Deps) closeSessionsByGrant(ctx context.Context, grantID string) {
+	if d.Term != nil {
+		d.Term.CloseByGrant(ctx, grantID, "grant_revoked")
+	}
+	if d.RDP != nil {
+		d.RDP.CloseByGrant(ctx, grantID, "grant_revoked")
+	}
+}
+
+// derefServerID 是可空 server_id 的审计用展开（nil → ""）。
+func derefServerID(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// grantKindOf 是可空 grant_kind 的审计用展开（nil → ""）。
+func grantKindOf(p *string) string {
+	return derefServerID(p)
 }

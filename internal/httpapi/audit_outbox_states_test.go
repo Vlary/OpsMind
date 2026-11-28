@@ -178,9 +178,10 @@ func TestApprovalExpireWritesOutbox(t *testing.T) {
 	}
 }
 
-// TestTerminalGrantConsumeWritesOutbox：grant 单次消费与
-// terminal.grant_consumed 审计同事务（消费成功即出现在 outbox）。
-func TestTerminalGrantConsumeWritesOutbox(t *testing.T) {
+// TestTerminalGrantUseWritesAudit：00017 起授权不再被消费（无状态变更），
+// 每次「凭授权开会话」仍写 terminal.grant_consumed 审计（动作名保留，语义
+// 是「本次会话依据此授权」），经进程内 audit.Writer 异步落哈希链。
+func TestTerminalGrantUseWritesAudit(t *testing.T) {
 	env := newTermTestEnv(t)
 	serverID := env.createServer(t, "linux", store.AuthMethodPassword)
 	grantID := env.grant(t, serverID)
@@ -190,19 +191,21 @@ func TestTerminalGrantConsumeWritesOutbox(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create session = %d body = %s", rec.Code, rec.Body.String())
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := env.auditW.Flush(ctx); err != nil {
+		t.Fatalf("flush audit: %v", err)
+	}
 	env.st.mu.Lock()
 	defer env.st.mu.Unlock()
 	found := false
-	for _, entry := range env.st.outbox {
-		var payload store.CreateAuditParams
-		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-			t.Fatalf("outbox payload: %v", err)
-		}
-		if payload.Action == "terminal.grant_consumed" && payload.ResourceID == grantID {
+	for _, row := range env.st.auditLogs {
+		if row.Action == "terminal.grant_consumed" && row.ResourceID == grantID {
 			found = true
+			break
 		}
 	}
 	if !found {
-		t.Fatal("terminal.grant_consumed must be written to audit_outbox in the consume transaction")
+		t.Fatal("terminal.grant_consumed audit missing after opening a session with the grant")
 	}
 }

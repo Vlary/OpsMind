@@ -201,9 +201,10 @@ test('alerts：诊断全链路——fix 审批→批准→执行失败 toast 全
     page.locator('.ant-message-success', { hasText: '已创建修复审批，请批准或拒绝' }),
   ).toBeVisible({ timeout: 15_000 });
   await expect(drawer.getByText('待审批的修复命令')).toBeVisible({ timeout: 15_000 });
-  // 建议命令原样出现在审批区。
+  // 建议命令原样出现在审批区（needs_approval 级：审批减负批起只读命令
+  // 在 auto_exec=false 的服务器上会直接执行，不再产生待审批 Alert）。
   await expect(
-    drawer.locator('.opsmind-admin-mono', { hasText: 'systemctl status sshd' }),
+    drawer.locator('.opsmind-admin-mono', { hasText: 'systemctl restart sshd' }),
   ).toBeVisible();
 
   const decideCalls: Array<{ url: string; status: number; body: unknown }> = [];
@@ -256,8 +257,10 @@ test('batch：tag 筛选+描述创建→批准→失败 toast 全文→partial �
   await expect(page.getByText(/已按 tags 筛选：e2e/)).toBeVisible();
 
   const commandBox = page.getByPlaceholder('df -h /');
-  await commandBox.fill('uptime');
-  await expect(page.getByText('安全').first()).toBeVisible({ timeout: 15_000 });
+  // 批准→partial→重试预填走的是审批流：用 needs_approval 命令（审批减负
+  // 批起只读命令在 auto_exec=false 的服务器上会直接执行，不再进审批）。
+  await commandBox.fill('systemctl restart nginx');
+  await expect(page.getByText('需审批').first()).toBeVisible({ timeout: 15_000 });
   await page.getByLabel('自然语言描述（可选）').fill('走查round5批量意图');
   // tag 筛选后下拉只剩 e2e-fake-host。
   await page.getByRole('combobox', { name: '目标服务器' }).click();
@@ -319,7 +322,7 @@ test('batch：tag 筛选+描述创建→批准→失败 toast 全文→partial �
   await jobRow.getByRole('button', { name: /详\s*情/ }).click();
   await expect(drawer.getByText('批量任务详情')).toBeVisible({ timeout: 15_000 });
   await drawer.getByRole('button', { name: /重试失败项（1 台）/ }).click();
-  await expect(commandBox).toHaveValue('uptime', { timeout: 10_000 });
+  await expect(commandBox).toHaveValue('systemctl restart nginx', { timeout: 10_000 });
 
   expect(watched.pageErrors, `batch pageerror：${watched.pageErrors.join(' | ')}`).toEqual([]);
   expect(watched.errors, `batch console error：${watched.errors.join(' | ')}`).toEqual([]);

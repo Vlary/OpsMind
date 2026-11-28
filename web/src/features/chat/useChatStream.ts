@@ -331,12 +331,14 @@ const ERROR_TEXT: Record<string, string> = {
   // admin or approver first"），中文管理员既读不懂也不知道该找谁。
   NO_SECOND_APPROVER:
     '可承担审批职责的启用账号（管理员 + 审批者合计）不足 2 个，无法批准或放宽；请联系管理员补充账号，或用主机侧 aiops break-glass 单次批准。',
-  DELIVERY_UNAVAILABLE: '通知通道不可用，邀请或重置令牌无法投递；请先配置 SMTP。',
+  DELIVERY_UNAVAILABLE:
+    '通知通道不可用，邀请或重置令牌无法投递；请配置 SMTP，或在主机上用 aiops user invite / aiops admin reset 处理。',
   APPROVAL_SELF_DECISION: '不能审批自己发起的请求，请由另一位审批者处理。',
   APPROVAL_LEGACY_EDIT: '该历史审批包含命令改写，已失效；请拒绝后重新发起。',
   POLICY_STALE: '策略目标已变化，请重新发起变更。',
   APPROVAL_MODE_WIDENING_FORBIDDEN: '会话门限不能比全局门限更宽。',
-  TERMINAL_APPROVAL_REQUIRED: '终端/桌面会话需要他人批准的单次授权。',
+  TERMINAL_APPROVAL_REQUIRED:
+    '该服务器需要先获得他人批准的授权（长期有效，管理员可撤销）才能开会话；请在终端/桌面页申请授权。',
   TERMINAL_GRANT_KIND_MISMATCH: '授权类型与终端/桌面不匹配。',
   LAST_ADMIN: '不能停用或降级最后一个管理员。',
   SELF_OPERATION: '不能对自己执行该操作。',

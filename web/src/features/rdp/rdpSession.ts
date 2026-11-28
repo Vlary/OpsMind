@@ -287,9 +287,21 @@ export class RdpSessionController {
    * 隧道层错误（WS 握手失败/服务端超时/上游不可达）：官方 Client 只挂
    * tunnel.oninstruction，onerror 不会传导到 client.onerror——此处直接
    * 置 failed 并透出底层 message（用户主动断开后的回环错误忽略）。
+   *
+   * 已连接（connected）后被服务端断开（如管理员撤销授权断开会话，00017）：
+   * 网关直接关 WS、无协议级错误指令，浏览器按异常关闭（1006）回环，
+   * WebSocketTunnel 派生 UPSTREAM_NOT_FOUND 且 message 为空——这是「会话
+   * 被断开」而非「建立连接失败」，按 disconnected 呈现（页头提示「连接已
+   * 断开」而非误导性的「请确认 guacd 已配置」）。连接期（含 UNSTABLE 的
+   * waiting——它只说明握手慢，会话从未建立过）的 tunnel 错误仍按 failed
+   * 处理：网关不可达等需要建立失败的明确反馈（w5b）。
    */
   private handleTunnelError(status: { code: number; message: string }): void {
     if (this.disposed || this.disconnectedByUser) {
+      return;
+    }
+    if (this.state.phase === 'connected') {
+      this.updateState({ phase: 'disconnected', error: status.message });
       return;
     }
     this.updateState({

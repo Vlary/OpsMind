@@ -9,7 +9,11 @@
 //      ready（连接 ID）——网关把它原样透传给浏览器；
 //   4. 发 sync 指令：guacamole-common-js 的 Client 在 WAITING 态收到
 //      sync 即转 CONNECTED（dist 源码 sync handler），页面出现「已连接」；
-//   5. 之后丢弃客户端上行指令（sync 回应 / nop keep-alive）。
+//   5. 之后定期发 nop 心跳（真实 guacd 1.5.0 行为，网关原样透传）——
+//      guacamole-common-js 的隧道在 receiveTimeout（默认 15s）内收不到
+//      任何指令会自行以「Server timeout」断开；不发心跳会让撤销断开等
+//      服务端行为与客户端自断竞速（00017 撤销断开用例实测踩坑）。客户端
+//      上行指令（sync 回应 / nop keep-alive）无需响应。
 //
 // 用法：node fake-guacd.mjs [port]   （默认 18082）
 
@@ -66,6 +70,8 @@ function decodeInstruction(buffer) {
 function handleConnection(socket) {
   let buffer = Buffer.alloc(0);
   let connected = false;
+  // nop 心跳：握手完成后启动（远小于 15s receiveTimeout），连接关闭清理。
+  let heartbeat = null;
 
   const readInstruction = () => {
     const decoded = decodeInstruction(buffer);
@@ -93,6 +99,9 @@ function handleConnection(socket) {
           const uuid = randomUUID();
           socket.write(encode(['ready', uuid]));
           socket.write(encode(['sync', '0']));
+          heartbeat = setInterval(() => {
+            socket.write(encode(['nop']));
+          }, 5_000);
         }
         // size/audio/video/image 与上行 sync/nop：无需响应。
       }
@@ -102,6 +111,11 @@ function handleConnection(socket) {
     }
   });
   socket.on('error', () => socket.destroy());
+  socket.on('close', () => {
+    if (heartbeat !== null) {
+      clearInterval(heartbeat);
+    }
+  });
 }
 
 const server = net.createServer(handleConnection);

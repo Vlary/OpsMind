@@ -55,12 +55,13 @@ function approverCookie(): string {
 }
 
 /**
- * createApprovedGrant 创建并批准一条 JIT 终端/RDP grant（00012）。
+ * createApprovedGrant 创建并批准一条 JIT 终端/RDP 授权（00012/00017）。
  *
- * 会话创建要求「他人批准的单次 grant」；页面会话是 admin，审批必须由
+ * 会话创建要求「他人批准的有效授权」；页面会话是 admin，审批必须由
  * reviewer 发起（服务端职责分离）。这里用 reviewer Cookie 直接调用
- * decide，随后页面点「打开终端」时后端会消费该用户在该服务器上最新一条
- * 已批准 grant（请求省略 grant_id）。
+ * decide。00017：申请理由 reason 必填（1–500 字）；批准后的授权长期有效
+ * 直到管理员撤销，开会话不再要求携带 grant_id（服务端按当前用户 + 服务器
+ * + 类型查找有效授权）。
  */
 export async function createApprovedGrant(
   page: Page,
@@ -70,8 +71,15 @@ export async function createApprovedGrant(
   const grantPath = kind === 'rdp' ? '/api/rdp/grants' : '/api/term/grants';
   const created = await page.request.post(grantPath, {
     headers: { Origin: E2E_ORIGIN },
-    data: { server_id: serverId },
+    data: { server_id: serverId, reason: 'e2e: 验证授权审批链路（夹具自动申请）' },
   });
+  if (created.status() === 409) {
+    // 00017：授权批准后长期有效（直到管理员撤销），同一用户对同一服务器
+    // 的重复申请被服务端 409 拒绝——夹具把这种情况视为成功：授权已可用，
+    // 无需再走 decide。409 错误体不带 approval id（现有调用方都不消费
+    // 返回值），返回空串。
+    return '';
+  }
   expect(created.status(), await created.text()).toBe(202);
   const body = (await created.json()) as { approval: { id: string } };
   const decided = await page.request.post(`/api/approvals/${body.approval.id}/decide`, {

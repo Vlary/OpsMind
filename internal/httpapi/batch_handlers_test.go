@@ -300,13 +300,15 @@ func getJSON(r *gin.Engine, path string) *httptest.ResponseRecorder {
 
 func TestBatchJobLifecycle(t *testing.T) {
 	r, d, st, ssh := newBatchTestEnv(t)
-	addBatchServer(t, st, "web-1", true)  // safe+auto_exec → 直接执行
-	addBatchServer(t, st, "web-2", false) // safe 未开 auto_exec → 审批
+	addBatchServer(t, st, "web-1", true)
+	addBatchServer(t, st, "web-2", false)
 
-	// 创建：POST /api/batch/jobs。
+	// 审批减负批起 safe 命令在 standard 档两台都直执行（不再逐台审批），生命
+	// 周期（创建→分派→审批→回填→done）改用 needs_approval 命令验证——
+	// standard 档 needs_approval 恒审批，auto_exec 与否都不例外。
 	w := postJSON(r, "/api/batch/jobs", createBatchJobRequest{
-		Description: "批量清理日志",
-		Command:     "ls -la",
+		Description: "批量重启服务",
+		Command:     "systemctl restart nginx",
 		ServerIDs:   []string{"web-1", "web-2"},
 	})
 	if w.Code != http.StatusCreated {
@@ -319,20 +321,38 @@ func TestBatchJobLifecycle(t *testing.T) {
 	if job.TotalCount != 2 {
 		t.Fatalf("total = %d", job.TotalCount)
 	}
-	// Dispatch 异步执行直执行台（五期评审：不再同步等待，REST 立即返回
-	// 分派中间态）→ running；轮询等待 web-1 的直执行命令真实发出。
-	// fakeSSHExec.calls 非并发安全但本用例单直执行台，读取前等待即可。
+	// Dispatch 异步分派（REST 立即返回中间态）；轮询等待两台回填审批。
 	deadline := time.Now().Add(5 * time.Second)
-	calls := 0
+	var apIDs [2]*string
 	for time.Now().Before(deadline) {
-		calls = ssh.callCount()
-		if calls >= 1 {
+		w = getJSON(r, "/api/batch/jobs/"+job.ID)
+		var detail struct {
+			Results []store.BatchResult `json:"results"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &detail)
+		if len(detail.Results) == 2 {
+			for i := range detail.Results {
+				if detail.Results[i].ServerID == "web-1" && detail.Results[i].ApprovalID != nil {
+					apIDs[0] = detail.Results[i].ApprovalID
+				}
+				if detail.Results[i].ServerID == "web-2" && detail.Results[i].ApprovalID != nil {
+					apIDs[1] = detail.Results[i].ApprovalID
+				}
+			}
+		}
+		if apIDs[0] != nil && apIDs[1] != nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if calls != 1 {
-		t.Fatalf("ssh calls = %d, want 1（仅 auto_exec 台直执行）", calls)
+	if apIDs[0] == nil || apIDs[1] == nil {
+		t.Fatalf("5s 内未回填 awaiting_approval results")
+	}
+	if *apIDs[0] == *apIDs[1] {
+		t.Fatal("two servers must get independent approvals")
+	}
+	if ssh.callCount() != 0 {
+		t.Fatalf("ssh calls = %d, want 0（needs_approval standard 档不直执行）", ssh.callCount())
 	}
 
 	// 列表。
@@ -347,11 +367,18 @@ func TestBatchJobLifecycle(t *testing.T) {
 		t.Fatalf("list = %s err=%v", w.Body.String(), err)
 	}
 
-	// 详情：逐台 results 可见（前端轮询入口）。
-	w = getJSON(r, "/api/batch/jobs/"+job.ID)
-	if w.Code != http.StatusOK {
-		t.Fatalf("get = %d", w.Code)
+	// decide approve（batch 分支）：执行并回填该台。发起人是 user-1，
+	// 职责分离要求由另一用户决定。
+	for i, id := range []*string{apIDs[0], apIDs[1]} {
+		ap, err := d.Approvals.Decide(context.Background(), approvals.DecideRequest{ApprovalID: *id, Approve: true, DecidedBy: "reviewer", Note: "", RequestID: "req"})
+		if err != nil {
+			t.Fatalf("decide %d: %v", i, err)
+		}
+		if err := d.Batch.OnApprovalDecided(context.Background(), ap, true); err != nil {
+			t.Fatalf("OnApprovalDecided %d: %v", i, err)
+		}
 	}
+	w = getJSON(r, "/api/batch/jobs/"+job.ID)
 	var detail struct {
 		Job     store.BatchJob      `json:"job"`
 		Results []store.BatchResult `json:"results"`
@@ -359,35 +386,81 @@ func TestBatchJobLifecycle(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
 		t.Fatalf("detail json: %v", err)
 	}
-	if len(detail.Results) != 2 {
-		t.Fatalf("results = %d", len(detail.Results))
-	}
-	var awaiting *store.BatchResult
-	for i := range detail.Results {
-		if detail.Results[i].Status == store.BatchResultAwaitingApproval {
-			awaiting = &detail.Results[i]
-		}
-	}
-	if awaiting == nil || awaiting.ApprovalID == nil {
-		t.Fatalf("no awaiting_approval result: %+v", detail.Results)
-	}
-
-	// decide approve（batch 分支）：执行并回填该台。发起人是 user-1，
-	// 职责分离要求由另一用户决定。
-	ap, err := d.Approvals.Decide(context.Background(), approvals.DecideRequest{ApprovalID: *awaiting.ApprovalID, Approve: true, DecidedBy: "reviewer", Note: "", RequestID: "req"})
-	if err != nil {
-		t.Fatalf("decide: %v", err)
-	}
-	if err := d.Batch.OnApprovalDecided(context.Background(), ap, true); err != nil {
-		t.Fatalf("OnApprovalDecided: %v", err)
-	}
-	w = getJSON(r, "/api/batch/jobs/"+job.ID)
-	_ = json.Unmarshal(w.Body.Bytes(), &detail)
 	if detail.Job.Status != store.BatchDone {
 		t.Fatalf("after approve job = %q, want done", detail.Job.Status)
 	}
+	// 详情：逐台 results 可见且全部 executed（前端轮询入口的契约）。
+	if len(detail.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(detail.Results))
+	}
+	for _, res := range detail.Results {
+		if res.Status != store.BatchResultExecuted {
+			t.Fatalf("result[%s] = %q, want executed", res.ServerID, res.Status)
+		}
+	}
 	if ssh.callCount() != 2 {
 		t.Fatalf("ssh calls = %d, want 2（审批台执行）", ssh.callCount())
+	}
+}
+
+// TestBatchJobSafeDirectExecution 审批减负批起 standard 档 safe 只读命令
+// 直执行（auto_exec 与否都不逐台审批）——REST 创建 → 直执行 → done 的
+// 分支此前在该文件没有任何覆盖（TestBatchJobLifecycle 改用 needs_approval
+// 命令走审批链路）。同时锁定 results 数量、状态、risk_level 与免审批。
+func TestBatchJobSafeDirectExecution(t *testing.T) {
+	r, _, st, ssh := newBatchTestEnv(t)
+	addBatchServer(t, st, "web-1", false)
+	addBatchServer(t, st, "web-2", true)
+
+	w := postJSON(r, "/api/batch/jobs", createBatchJobRequest{
+		Description: "批量查看负载",
+		Command:     "ls -la",
+		ServerIDs:   []string{"web-1", "web-2"},
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", w.Code, w.Body.String())
+	}
+	var job store.BatchJob
+	if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil {
+		t.Fatalf("job json: %v", err)
+	}
+	if job.TotalCount != 2 {
+		t.Fatalf("total = %d", job.TotalCount)
+	}
+
+	// Dispatch 异步直执行（REST 立即返回分派中间态）；轮询到 job 终态。
+	deadline := time.Now().Add(5 * time.Second)
+	var detail struct {
+		Job     store.BatchJob      `json:"job"`
+		Results []store.BatchResult `json:"results"`
+	}
+	for time.Now().Before(deadline) {
+		w = getJSON(r, "/api/batch/jobs/"+job.ID)
+		_ = json.Unmarshal(w.Body.Bytes(), &detail)
+		if detail.Job.Status == store.BatchDone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if detail.Job.Status != store.BatchDone {
+		t.Fatalf("job = %q, want done（两台都直执行）", detail.Job.Status)
+	}
+	if len(detail.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(detail.Results))
+	}
+	for _, res := range detail.Results {
+		if res.Status != store.BatchResultExecuted {
+			t.Fatalf("result[%s] = %q, want executed（safe 只读 standard 档直执行）", res.ServerID, res.Status)
+		}
+		if res.RiskLevel != "safe" {
+			t.Fatalf("result[%s] risk_level = %q, want safe", res.ServerID, res.RiskLevel)
+		}
+		if res.ApprovalID != nil {
+			t.Fatalf("result[%s] must not create approval, got %s", res.ServerID, *res.ApprovalID)
+		}
+	}
+	if ssh.callCount() != 2 {
+		t.Fatalf("ssh calls = %d, want 2（直执行）", ssh.callCount())
 	}
 }
 
@@ -395,8 +468,10 @@ func TestBatchJobCancelAwaitingApproval(t *testing.T) {
 	r, _, st, _ := newBatchTestEnv(t)
 	addBatchServer(t, st, "web-9", false)
 
+	// needs_approval 命令（审批减负批起 safe 命令在 standard 档直执行，取消测试
+	// 需要一审批台才能观察到 cancelled 结果）。
 	w := postJSON(r, "/api/batch/jobs", createBatchJobRequest{
-		Command: "df -h", ServerIDs: []string{"web-9"},
+		Command: "systemctl restart nginx", ServerIDs: []string{"web-9"},
 	})
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create = %d", w.Code)
@@ -475,7 +550,7 @@ func TestBatchApprovalExecutionExitCode(t *testing.T) {
 	runDecide := func(t *testing.T, execFn func(context.Context, sshx.Target, sshx.RunRequest) (sshx.RunResult, error)) executionSummary {
 		t.Helper()
 		r, d, st, ssh := newBatchTestEnv(t)
-		addBatchServer(t, st, "web-1", false) // 未开 auto_exec → 审批
+		addBatchServer(t, st, "web-1", false)
 		ssh.execFn = execFn
 		// decide 路由也必须在测试身份中间件之下（00012：Service.Decide 要求
 		// decided_by 非空；生产路由由 requireAuth 注入）。
@@ -483,8 +558,10 @@ func TestBatchApprovalExecutionExitCode(t *testing.T) {
 		approvalsGroup.Use(withTestAdminIdentity())
 		approvalsGroup.POST("/approvals/:id/decide", d.handleDecideApproval)
 
+		// needs_approval 命令（审批减负批起 safe 命令在 standard 档直执行，不再
+		// 产生审批）。
 		w := postJSON(r, "/api/batch/jobs", createBatchJobRequest{
-			Command: "ls -la", ServerIDs: []string{"web-1"},
+			Command: "systemctl restart nginx", ServerIDs: []string{"web-1"},
 		})
 		if w.Code != http.StatusCreated {
 			t.Fatalf("create = %d: %s", w.Code, w.Body.String())

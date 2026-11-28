@@ -98,7 +98,8 @@ export function approvalCardTitle(approval: Approval): string {
  * 审批者会以为漏了命令内容。这里按 source 显式声明，渲染分支据此收敛：
  *   - command：chat/console/batch，有真实命令（可能含历史改写双行）；
  *   - policy：只渲染「策略：from → to」；
- *   - terminal：只渲染目标服务器与授权时长。
+ *   - terminal：只渲染目标服务器与申请理由（00017：无命令；授权长期有效
+ *     的说明由下方正文呈现）。
  */
 export type ApprovalBodyKind = 'command' | 'policy' | 'terminal';
 
@@ -251,8 +252,16 @@ export default function ApprovalCard({ approval, conversationId, onUpdated }: Ap
       title={
         <Space wrap size={8}>
           <span>{approvalCardTitle(approval)}</span>
-          <RiskBadge level={approval.risk_level} />
+          {/* 00017：终端/RDP 授权申请是一次特权会话的准入，不是一条「安全
+              命令」——风险徽章（绿色「安全」）对它语义错位，不渲染；policy
+              审批照常显示（走查 L7：徽章只对 terminal 来源隐藏）。 */}
+          {bodyKind === 'command' || bodyKind === 'policy' ? (
+            <RiskBadge level={approval.risk_level} />
+          ) : null}
           <StatusTag status={effectiveStatus} label={cancelled ? '已取消' : undefined} />
+          {/* 00017：管理员撤销授权不改审批 status（恒 approved），撤销事实
+              经 revoked_at 单独标记展示。 */}
+          {approval.revoked_at ? <Tag>已撤销</Tag> : null}
           {edited ? <Tag color="purple">用户改写</Tag> : null}
         </Space>
       }
@@ -280,14 +289,17 @@ export default function ApprovalCard({ approval, conversationId, onUpdated }: Ap
           </Typography.Text>
         </Space>
 
-        <Space wrap size={8}>
-          {/* 契约 6.3/2.11 约定 1：审批卡展示创建时门限快照（「在 <mode> 门限
-              下请求审批」）；门限变更不迁移已建审批（approvals.approval_mode
-              为创建时快照，schema 必填）。 */}
-          <Typography.Text type="secondary">
-            在 <ApprovalModeTag mode={approval.approval_mode} /> 门限下请求审批
-          </Typography.Text>
-        </Space>
+        {/* 契约 6.3/2.11 约定 1：审批卡展示创建时门限快照（「在 <mode> 门限
+            下请求审批」）；门限变更不迁移已建审批（approvals.approval_mode
+            为创建时快照，schema 必填）。00017：终端/RDP 授权申请不走命令
+            门限，「在 X 门限下请求审批」对它没有意义，不渲染。 */}
+        {bodyKind !== 'terminal' ? (
+          <Space wrap size={8}>
+            <Typography.Text type="secondary">
+              在 <ApprovalModeTag mode={approval.approval_mode} /> 门限下请求审批
+            </Typography.Text>
+          </Space>
+        ) : null}
 
         {bodyKind === 'command' ? (
           edited ? (
@@ -347,20 +359,29 @@ export default function ApprovalCard({ approval, conversationId, onUpdated }: Ap
           </Space>
         ) : null}
         {bodyKind === 'terminal' ? (
-          // terminal 审批同样没有命令：只呈现目标服务器与单次授权时长。
+          // terminal 审批没有命令（00017）：呈现申请类型与目标服务器（申请
+          // 理由由下方「申请理由」区块统一展示），并说明新授权语义——批准后
+          // 长期有效、管理员可随时撤销。会话时长上限不在设置接口下发（后端
+          // 按部署常量执行：终端空闲 10 分钟/最长 8 小时、RDP 空闲 30 分钟/
+          // 最长 8 小时），前端不写死可能过时的数字。
           <Space orientation="vertical" size={4}>
             <Typography.Text>
-              目标：{approval.server_name || '未知服务器'}（单次授权，30 分钟内有效）
+              申请{approval.grant_kind === 'rdp' ? '远程桌面' : '终端'}授权：
+              {approval.server_name || '未知服务器'}
             </Typography.Text>
             <Typography.Text type="secondary">
-              本审批只授予一次交互会话，不含可执行命令；批准后由发起人打开
-              {approval.grant_kind === 'rdp' ? '桌面' : '终端'}消费。
+              批准后长期有效，管理员可随时撤销；单个会话有时长上限。本审批不含可执行命令，
+              批准后由发起人打开{approval.grant_kind === 'rdp' ? '桌面' : '终端'}。
             </Typography.Text>
           </Space>
         ) : null}
 
         <div>
-          <Typography.Text type="secondary">风险原因：</Typography.Text>
+          {/* 00017：终端/RDP 授权申请的 reason 是申请理由（不是命中的风险
+              规则），标签随来源切换。 */}
+          <Typography.Text type="secondary">
+            {bodyKind === 'terminal' ? '申请理由：' : '风险原因：'}
+          </Typography.Text>
           {ruleLabel ? (
             <>
               <Typography.Text>{ruleLabel}</Typography.Text>
@@ -474,12 +495,28 @@ export default function ApprovalCard({ approval, conversationId, onUpdated }: Ap
         ) : null}
 
         {decisionState === 'waiting' ? (
-          <Alert
-            type="info"
-            showIcon
-            title="等待审批者处理"
-            description="当前账号没有审批权限；审批将由具备审批权限的账号处理。"
-          />
+          // 走查第 4 轮（00017 补强）：降级模式下没有任何人能批准——发起人
+          // 若只看到「等待审批者处理」会一直空等。single_admin_degraded 为
+          // true 时改说清楚原因与出路；undefined（存储不可用/未加载，未知
+          // 状态）保持原等待文案，不误判为未降级。L9（走查 low）：不渲染
+          // 「去用户管理」入口——管理员才有 users:read，而管理员不会进入
+          // waiting 分支，入口实际不可达，只给可操作的文字说明。
+          singleAdminDegraded === true ? (
+            <Alert
+              type="warning"
+              showIcon
+              data-testid="requester-degraded-notice"
+              title="当前只有一个可审批账号，没有人能批准这条请求。"
+              description="请联系管理员创建第二个管理员或审批者账号。"
+            />
+          ) : (
+            <Alert
+              type="info"
+              showIcon
+              title="等待审批者处理"
+              description="当前账号没有审批权限；审批将由具备审批权限的账号处理。"
+            />
+          )
         ) : null}
 
         {decisionState === 'self' ? (

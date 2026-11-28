@@ -86,16 +86,21 @@ describe('termServerOptionLabel（走查 C2）', () => {
 });
 
 describe('describeTermCreateFailure（走查 A3）', () => {
-  it('TERM_SESSION_EXISTS 解释收尾时序并说明授权未被消耗', () => {
+  it('TERM_SESSION_EXISTS 解释收尾时序（00017 起授权无消费概念，不再提授权未被消耗）', () => {
     const text = describeTermCreateFailure(
       makeFailure('TERM_SESSION_EXISTS', 'server already has an active session'),
     );
     expect(text).toContain('已有活动终端会话');
     expect(text).toContain('收尾');
-    // 第 4 轮走查 medium：409 在 grant 消费前判定，文案不得再引导用户
-    // 「稍候重试」到必然 403 的路径，而应明确授权未消耗、无需重新申请。
-    expect(text).toContain('本次授权未被消耗');
-    expect(text).toContain('无需重新申请');
+    expect(text).not.toContain('本次授权未被消耗');
+  });
+
+  it('TERM_SESSION_EXISTS 带占用者显示名时点名（00017：details.holder_display_name）', () => {
+    const failure = makeFailure('TERM_SESSION_EXISTS', 'server already has an active session');
+    failure.details = { holder_display_name: '张三' };
+    const text = describeTermCreateFailure(failure);
+    expect(text).toContain('正由 张三 使用');
+    expect(text).not.toContain('已有活动终端会话');
   });
 
   it('其他错误码回落通用映射（保留底层原因拼接）', () => {

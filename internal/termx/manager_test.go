@@ -239,9 +239,16 @@ func (f *fakeTerminalStore) Get(_ context.Context, id string) (store.TerminalSes
 }
 
 func (f *fakeTerminalStore) List(_ context.Context, flt store.InteractiveSessionFilter) ([]store.TerminalSession, error) {
+	// limit 语义对齐 postgres pageLimit：0 取默认，超上限（200）返回
+	// ErrInvalid——宽容降级会掩盖调用方传超限 limit 的缺陷（00017
+	// CloseByGrant 曾传 RevokeBatchSize=500，单测通过、postgres 上撤销
+	// 静默失效）。
 	limit := flt.Limit
-	if limit <= 0 || limit > 200 {
+	if limit == 0 {
 		limit = 50
+	}
+	if limit < 0 || limit > 200 {
+		return nil, store.ErrInvalid
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -251,6 +258,9 @@ func (f *fakeTerminalStore) List(_ context.Context, flt store.InteractiveSession
 			continue
 		}
 		if flt.ServerID != "" && s.ServerID != flt.ServerID {
+			continue
+		}
+		if flt.GrantID != "" && s.GrantID != flt.GrantID {
 			continue
 		}
 		items = append(items, *s)
@@ -916,6 +926,59 @@ func TestAttachDialFailureReturnsErrConnectFailed(t *testing.T) {
 	waitForRow(t, f.term, s.ID, reasonError)
 }
 
+// TestAttachRecorderFailureWritesAudit 覆盖录制初始化失败路径：会话按契约
+// 不中断（写入失败不中断会话），但「本会话无录制」的事实必须写
+// terminal.record_failed 审计——契约 12.3 第 19 条「状态被系统改了但没有
+// 对应审计的收敛都视为缺陷」，此前只记 error 日志，审计员无法区分
+// 「没有录制」与「录制被静默丢弃」。
+func TestAttachRecorderFailureWritesAudit(t *testing.T) {
+	f := newTestFixture(t, Config{MaxSessions: 2})
+	srv := store.Server{
+		ID:         uuid.NewString(),
+		Name:       "rec-host",
+		OS:         store.ServerOSLinux,
+		AuthMethod: store.AuthMethodPassword,
+	}
+	userID := "user-rec"
+	s, err := f.manager.Open(context.Background(), srv, userID, 100, 30)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// 录制目录不可写：NewRecorder 失败（与 TestRecorderFailsClosedWhenDirMissing
+	// 同一错误路径；fixture 默认 TempDir 可写，这里在 Attach 前覆盖）。
+	f.manager.cfg.RecordingsDir = "/proc/definitely-not-writable"
+
+	conn := newFakeConn()
+	defer conn.Close()
+	// Attach 成功（nil）且 PTY 建立：录制失败不中断会话。
+	if err := f.manager.Attach(conn, s.ID, userID, "req-rec", "127.0.0.1", f.sshTarget(srv)); err != nil {
+		t.Fatalf("attach must not fail on recorder init: %v", err)
+	}
+	waitReady(t, conn)
+	conn.Close()
+	waitForRow(t, f.term, s.ID, reasonClientClosed)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := f.auditW.Flush(ctx); err != nil {
+		t.Fatalf("audit flush: %v", err)
+	}
+	ev, ok := f.auditL.find("terminal.record_failed")
+	if !ok {
+		t.Fatalf("terminal.record_failed not written; actions=%v", f.auditL.actions())
+	}
+	if ev.ResourceType != "terminal_session" || ev.ResourceID != s.ID || ev.ActorID != userID {
+		t.Fatalf("unexpected record_failed event: %+v", ev)
+	}
+	detail := detailOf(t, ev)
+	if detail["session_id"] != s.ID {
+		t.Fatalf("record_failed detail.session_id = %v, want %s", detail["session_id"], s.ID)
+	}
+	if reason, _ := detail["reason"].(string); reason == "" {
+		t.Fatalf("record_failed detail.reason empty: %v", detail)
+	}
+}
+
 // sshTarget 构造指向测试 SSH server 的连接目标。
 func (f *testFixture) sshTarget(srv store.Server) sshx.Target {
 	return sshx.Target{
@@ -1277,6 +1340,53 @@ func TestCloseByUserEndsSessions(t *testing.T) {
 	defer cancel()
 	f.manager.CloseByUser(ctx, "user-cbu", reasonError)
 	waitForRow(t, f.term, s.ID, reasonError)
+}
+
+// TestCloseByGrantEndsSessions 00017：撤销授权即时生效——由该 grant 建立
+// 的 live 会话（已 Attach 的 WS）被关闭（ended_reason=grant_revoked），
+// 其它授权的会话不受影响；不在进程内的 active 行（重启残留孤儿）直接关闭。
+func TestCloseByGrantEndsSessions(t *testing.T) {
+	f := newTestFixture(t, Config{MaxSessions: 4})
+	srv := store.Server{ID: uuid.NewString(), OS: store.ServerOSLinux, AuthMethod: store.AuthMethodPassword}
+	grantID := uuid.NewString()
+	otherGrant := uuid.NewString()
+	s, err := f.manager.OpenForAuthSession(context.Background(), srv, "user-cbg", "auth-cbg", grantID, 0, 0)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	conn := newFakeConn()
+	defer conn.Close()
+	if err := f.manager.Attach(conn, s.ID, "user-cbg", "req-cbg", "127.0.0.1", f.sshTarget(srv)); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	waitReady(t, conn)
+	// 另一条 grant 的会话作对照（同 manager、不同 grant；同服务器单会话，
+	// 对照会话用另一台服务器）。
+	otherSrv := store.Server{ID: uuid.NewString(), OS: store.ServerOSLinux, AuthMethod: store.AuthMethodPassword}
+	other, err := f.manager.OpenForAuthSession(context.Background(), otherSrv, "user-cbg2", "auth-cbg2", otherGrant, 0, 0)
+	if err != nil {
+		t.Fatalf("open other: %v", err)
+	}
+	// 孤儿行：直接落库（不进进程注册表），模拟重启残留。
+	orphan, err := f.term.Create(context.Background(), store.CreateTerminalSessionParams{
+		ServerID: srv.ID, UserID: "user-orphan", GrantID: grantID, StartedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatalf("create orphan: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f.manager.CloseByGrant(ctx, grantID, "grant_revoked")
+	waitForRow(t, f.term, s.ID, "grant_revoked")
+	if row, err := f.term.Get(context.Background(), orphan.ID); err != nil ||
+		row.Status != store.SessionClosed || row.EndedReason != "grant_revoked" {
+		t.Fatalf("orphan row = %+v, %v; want closed/grant_revoked", row, err)
+	}
+	// 其它 grant 的会话不受影响。
+	if row, err := f.term.Get(context.Background(), other.ID); err != nil || row.Status != store.SessionActive {
+		t.Fatalf("other grant session = %+v, %v; want untouched active", row, err)
+	}
 }
 
 // TestAuthorizerRecheckEndsRevokedSession 契约 12.3 第 13 条：每 30 秒复检

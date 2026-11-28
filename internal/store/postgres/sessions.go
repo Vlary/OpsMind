@@ -70,3 +70,12 @@ func (s sessionStore) DeleteExpired(ctx context.Context, before time.Time) (int6
 	tag, err := s.q.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= $1`, utc(before))
 	return tag.RowsAffected(), mapError(err)
 }
+
+// RevokeAllSessions 删除全部登录会话并返回行数。主机侧
+// `aiops sessions revoke-all`（数据库从备份恢复后吊销存量会话的收敛手段）
+// 经窄接口断言调用；不进 SessionStore 核心接口，避免所有测试 fake 跟着
+// 扩方法。必须在调用方事务内执行，与审计同提交。
+func (s sessionStore) RevokeAllSessions(ctx context.Context) (int64, error) {
+	tag, err := s.q.Exec(ctx, `DELETE FROM sessions`)
+	return tag.RowsAffected(), mapError(err)
+}

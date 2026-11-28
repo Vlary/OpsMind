@@ -9,6 +9,7 @@ package approvals
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -180,5 +181,89 @@ func TestExpireNoCandidatesNoAudit(t *testing.T) {
 	flushAudit(t, svc)
 	if rows := rec.byAction(actionExpired); len(rows) != 0 {
 		t.Fatalf("approval.expired rows = %d, want 0", len(rows))
+	}
+}
+
+// pending 积压超过一页时，已到期的老行也必须逐条写审计（走查 medium）：
+// 此前候选快照取「最新 expireCandidateLimit 条 pending 再筛到期」，一页
+// 未到期的新行会把到期老行挤出快照，它们只剩聚合 count、逐条审计永久
+// 丢失。修复后精确扫描按 expires_at ASC 游标翻页取完全部到期行。
+func TestExpireAuditsAllExpiredBeyondPage(t *testing.T) {
+	svc, repo, rec := newAuditService(t)
+	ctx := context.Background()
+	// base 时刻足够早：老行（到期）排在 requested_at 升序的最前面，
+	// 新行（未到期）依次排后面并占满旧快照的一页（200 条）。
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const numNew = 200 // 与 expireCandidateLimit 一致，恰好占满一页
+	const numOld = 5
+	repo.mu.Lock()
+	for i := 0; i < numOld; i++ {
+		id := fmt.Sprintf("ap-old-%02d", i)
+		repo.items[id] = store.Approval{
+			ID: id, Status: store.ApprovalPending, Source: "chat",
+			Command:     "systemctl restart nginx",
+			RequestedAt: base.Add(time.Duration(i) * time.Second),
+			ExpiresAt:   base.Add(time.Duration(i) * time.Second).Add(time.Minute),
+		}
+	}
+	for i := 0; i < numNew; i++ {
+		id := fmt.Sprintf("ap-new-%03d", i)
+		repo.items[id] = store.Approval{
+			ID: id, Status: store.ApprovalPending, Source: "chat",
+			Command:     "df -h",
+			RequestedAt: base.Add(time.Minute + time.Duration(i)*time.Second),
+			ExpiresAt:   base.Add(2 * time.Hour), // 远未到期
+		}
+	}
+	repo.mu.Unlock()
+
+	// 扫描时刻晚于老行到期、早于新行到期：只有老行被过期。
+	now := base.Add(time.Hour)
+	n, err := svc.Expire(ctx, now)
+	if err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	if n != numOld {
+		t.Fatalf("expired = %d, want %d", n, numOld)
+	}
+	flushAudit(t, svc)
+
+	rows := rec.byAction(actionExpired)
+	// 每条到期老行各有一行逐条审计（ResourceID=审批 ID）。
+	seen := make(map[string]bool, numOld)
+	var aggregate *store.AuditLog
+	for i := range rows {
+		if rows[i].ResourceID == "" {
+			aggregate = &rows[i]
+			continue
+		}
+		seen[rows[i].ResourceID] = true
+	}
+	for i := 0; i < numOld; i++ {
+		id := fmt.Sprintf("ap-old-%02d", i)
+		if !seen[id] {
+			t.Fatalf("missing per-approval audit for expired old row %s（积压超过一页时逐条审计不得丢失）: %+v", id, rows)
+		}
+	}
+	// 未到期的新行不得被过期、不得落审计。
+	for i := 0; i < numNew; i++ {
+		id := fmt.Sprintf("ap-new-%03d", i)
+		if seen[id] {
+			t.Fatalf("alive approval %s must not be audited as expired", id)
+		}
+		repo.mu.Lock()
+		status := repo.items[id].Status
+		repo.mu.Unlock()
+		if status != store.ApprovalPending {
+			t.Fatalf("alive approval %s status = %s, want pending", id, status)
+		}
+	}
+	// 聚合行保留（确有聚合对象时才写），count 是真实过期条数。
+	if aggregate == nil {
+		t.Fatalf("missing aggregate approval.expired row（旧口径必须保留）: %+v", rows)
+	}
+	aggDetail := detailMap(t, aggregate.Detail)
+	if aggDetail["count"] != float64(numOld) {
+		t.Fatalf("aggregate count = %v, want %d", aggDetail["count"], numOld)
 	}
 }

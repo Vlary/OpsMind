@@ -13,6 +13,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -47,10 +48,12 @@ const (
 // REST 端点挂 protected（requireAuth）；WS 端点挂裸 api 组——升级前的
 // Origin→Cookie→业务校验由 handler 自行完成（契约 6.5 写死顺序）。
 func (d *Deps) RegisterRdpRoutes(protected, api *gin.RouterGroup) {
-	// 00012：JIT grant 申请（source=terminal、grant_kind=rdp）。
+	// 00012：JIT grant 申请（source=terminal、grant_kind=rdp；00017 起批准后永久可用）。
 	d.guard(protected, http.MethodPost, "/rdp/grants", authz.PermTerminal, d.handleCreateRdpGrant)
-	// 第 2 轮走查（low）：发起人可见的「已批准、待消费」授权列表（只返回本人）。
+	// 第 2 轮走查（low）：发起人可见的有效授权列表（只返回本人）。
 	d.guard(protected, http.MethodGet, "/rdp/grants", authz.PermTerminal, d.handleListRdpGrants)
+	// 00017：管理员撤销一条授权（user:write），写 terminal.grant_revoked。
+	d.guard(protected, http.MethodDelete, "/rdp/grants/:id", authz.PermUsersWrite, d.handleRevokeRdpGrant)
 	d.guard(protected, http.MethodPost, "/rdp/sessions", authz.PermTerminal, d.handleCreateRdpSession)
 	// 列表/录制对 auditor 跨用户只读（audit:read），owner 只看自己。
 	d.guardAny(protected, http.MethodGet, "/rdp/sessions", []authz.Permission{authz.PermTerminal, authz.PermAudit}, d.handleListRdpSessions)
@@ -66,7 +69,8 @@ func (d *Deps) RegisterRdpRoutes(protected, api *gin.RouterGroup) {
 
 type rdpSessionCreateRequest struct {
 	ServerID string `json:"server_id"`
-	// GrantID 是已批准、未消费的 source=terminal/grant_kind=rdp 审批 id。
+	// GrantID 兼容旧前端（00012）：00017 起不再要求携带，带了也只在服务端
+	// 作为查找目标（归属校验不变），不再「消费」。
 	GrantID string `json:"grant_id"`
 	Width   *int   `json:"width"`
 	Height  *int   `json:"height"`
@@ -122,7 +126,7 @@ func (d *Deps) handleCreateRdpSession(c *gin.Context) {
 		d.handleStoreError(c, err, apierr.ServerNotFound)
 		return
 	}
-	// 目标能力先于 grant 消费判定（不可用目标不应烧掉已批准的 grant）。
+	// 目标能力先于授权判定（不可用目标不应消耗审批资源）。
 	if server.OS != store.ServerOSWindows {
 		writeAPIError(c, http.StatusBadRequest, apierr.RdpUnsupported, "server os is not windows")
 		return
@@ -131,39 +135,72 @@ func (d *Deps) handleCreateRdpSession(c *gin.Context) {
 		writeAPIError(c, http.StatusBadRequest, apierr.RdpNoCredentials, "server has no password credential")
 		return
 	}
-	// 00012：RDP 会话同样必须叠加他人批准的单次 rdp grant。
+	// 00012：RDP 会话同样必须叠加他人批准的有效 rdp grant（00017 起不消费）。
 	// 契约 12.3 第 11 条：单管理员降级模式不得开 RDP（fail-closed）。
 	if !d.requireSecondApprover(c, authz.PermTerminal, "rdp.session") {
 		return
 	}
-	// 第 4 轮走查 medium：同终端路径，先预检同服务器活动会话，再消费 grant；
-	// Open 失败时回滚 consumed_at 保留可重试。
+	// 同终端路径：授权查找先于「同服务器已有活动会话」预检——没有有效
+	// 授权的用户先得到 403，不泄露占用者是谁（409 冲突体带 holder
+	// display_name）。授权不因 409 损失（00017 起不消费），Open 失败时
+	// 无副作用（不留脏会话行）。
+	grant, ok := d.lookupTerminalGrant(c, req.GrantID, server.ID, "rdp")
+	if !ok {
+		return
+	}
 	if active, cerr := d.Store.RdpSessions().CountActiveByServer(c.Request.Context(), server.ID); cerr != nil {
 		d.logHandlerError(c, "rdp session precheck failed", cerr)
 		writeError(c, apierr.Internal, "internal server error")
 		return
 	} else if active > 0 {
-		writeAPIError(c, http.StatusConflict, apierr.RdpSessionExists, "server already has an active rdp session")
-		return
-	}
-	grant, ok := d.consumeTerminalGrant(c, req.GrantID, server.ID, "rdp")
-	if !ok {
+		// 冲突体带占用者显示名（同终端路径；openapi
+		// error.details.holder_display_name），只暴露显示名。
+		d.writeSessionConflict(c, apierr.RdpSessionExists,
+			"server already has an active rdp session", d.rdpSessionHolder(c.Request.Context(), server.ID))
 		return
 	}
 
 	session, err := d.RDP.Open(c.Request.Context(), server, user.ID, width, height, dpi)
 	if err != nil {
-		d.releaseTerminalGrant(c, grant, "rdp")
+		// 00017：授权未被消费，Open 失败无需回滚；rdpx 建行失败不落行，
+		// 此路径不留脏行。
 		d.writeRdpOpenError(c, err)
 		return
 	}
+	// 会话行补写所依据的授权 id（00017）：rdpx.Open 不感知 grant，审计与
+	// 追责需要 rdp_sessions 与 terminal_sessions（00015）一样能回答「本次
+	// 连接依据哪条授权」。补写失败只记日志——会话本身有效，授权检查已在
+	// Open 前完成，不因此断开已建立的会话。
+	if gs := store.RdpSessionGrantStoreOf(d.Store); gs != nil {
+		if gerr := gs.SetGrantID(c.Request.Context(), session.ID, grant.ID); gerr != nil {
+			d.logHandlerError(c, "persist rdp session grant failed", gerr)
+		}
+	}
+	// 消费审计在会话行成功建立（含 grant_id 补写）之后写（detail 带
+	// session_id）：每条 terminal.grant_consumed 都必须有对应 session.start。
+	d.auditGrantConsumed(c, grant, "rdp", session.ID)
 	c.JSON(http.StatusCreated, gin.H{
 		"session": session,
 		"ws_url":  "/api/rdp/sessions/" + session.ID + "/ws",
 	})
 }
 
-// writeRdpOpenError 映射 rdpx.Open 的哨兵错误（契约 9.6）。
+// rdpSessionHolder 查同服务器活动 RDP 会话的占用者显示名（同终端路径，
+// 只取 display_name/username，不暴露占用者其它字段）。
+func (d *Deps) rdpSessionHolder(ctx context.Context, serverID string) string {
+	rows, err := d.Store.RdpSessions().List(ctx, store.InteractiveSessionFilter{
+		Status: store.SessionActive, ServerID: serverID, Limit: 1,
+	})
+	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	return d.userDisplayName(ctx, rows[0].UserID)
+}
+
+// writeRdpOpenError 映射 rdpx.Open 的哨兵错误（契约 9.6）。ErrSessionExists
+// 的 409 与终端路径（writeTermOpenError）同形态：错误体
+// details.holder_display_name 带占用者显示名（rdpx.ExistsError 携带
+// server_id；老式裸哨兵无 id 时省略该字段）。
 func (d *Deps) writeRdpOpenError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, rdpx.ErrUnsupported):
@@ -173,7 +210,13 @@ func (d *Deps) writeRdpOpenError(c *gin.Context, err error) {
 	case errors.Is(err, rdpx.ErrGuacdUnavailable):
 		writeAPIError(c, http.StatusServiceUnavailable, apierr.GuacdUnavailable, "guacd is not configured or unreachable")
 	case errors.Is(err, rdpx.ErrSessionExists):
-		writeAPIError(c, http.StatusConflict, apierr.RdpSessionExists, "server already has an active rdp session")
+		holder := ""
+		var exists *rdpx.ExistsError
+		if errors.As(err, &exists) && exists.ServerID != "" {
+			holder = d.rdpSessionHolder(c.Request.Context(), exists.ServerID)
+		}
+		d.writeSessionConflict(c, apierr.RdpSessionExists,
+			"server already has an active rdp session", holder)
 	case errors.Is(err, rdpx.ErrSessionLimit):
 		writeAPIError(c, http.StatusTooManyRequests, apierr.RdpSessionLimit, "rdp session limit reached")
 	default:
@@ -191,6 +234,17 @@ func (d *Deps) handleListRdpSessions(c *gin.Context) {
 		return
 	}
 	filter := store.InteractiveSessionFilter{Limit: limit}
+	// 契约 12.3 第 4 条：非 audit:read 强制只看自己的会话。归属条件经
+	// filter.UserID 下沉到 SQL（LIMIT 之前），Go 侧不再二次过滤。用户身份
+	// 取不到时失败关闭（拒绝而不是空值=不过滤，防止返回全部用户的会话）。
+	if !authz.Allowed(c, authz.PermAudit) {
+		user, ok := userFromContext(c)
+		if !ok {
+			writeError(c, apierr.AuthRequired, "authentication required")
+			return
+		}
+		filter.UserID = user.ID
+	}
 	if raw := c.Query("status"); raw != "" {
 		status := store.InteractiveSessionStatus(raw)
 		if status != store.SessionActive && status != store.SessionClosed {
@@ -210,17 +264,6 @@ func (d *Deps) handleListRdpSessions(c *gin.Context) {
 	if err != nil {
 		d.handleStoreError(c, err, apierr.RdpSessionNotFound)
 		return
-	}
-	// 契约 12.3 第 4 条：非 audit:read 强制只看自己的会话。
-	if !authz.Allowed(c, authz.PermAudit) {
-		me := c.GetString("user_id")
-		own := make([]store.RdpSession, 0, len(items))
-		for _, it := range items {
-			if it.UserID == me {
-				own = append(own, it)
-			}
-		}
-		items = own
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -249,22 +292,29 @@ func (d *Deps) handleListRdpRecordings(c *gin.Context) {
 		return
 	}
 	// 有录制文件的已结束会话（openapi：status=closed 且 recording_file 非空）。
-	items, err := d.Store.RdpSessions().List(c.Request.Context(), store.InteractiveSessionFilter{
+	// 契约 12.3 第 4 条：非 audit:read 的归属过滤下沉到 SQL（filter.UserID），
+	// Go 侧不再按 user_id 二次过滤。身份取不到时失败关闭（拒绝而不是
+	// 空值=不过滤）。
+	filter := store.InteractiveSessionFilter{
 		Status: store.SessionClosed,
 		Limit:  limit,
-	})
+	}
+	if !authz.Allowed(c, authz.PermAudit) {
+		user, ok := userFromContext(c)
+		if !ok {
+			writeError(c, apierr.AuthRequired, "authentication required")
+			return
+		}
+		filter.UserID = user.ID
+	}
+	items, err := d.Store.RdpSessions().List(c.Request.Context(), filter)
 	if err != nil {
 		d.handleStoreError(c, err, apierr.RdpSessionNotFound)
 		return
 	}
-	auditor := authz.Allowed(c, authz.PermAudit)
-	me := c.GetString("user_id")
 	out := make([]rdpRecordingItem, 0, len(items))
 	for _, s := range items {
 		if !s.HasRecording {
-			continue
-		}
-		if !auditor && s.UserID != me {
 			continue
 		}
 		out = append(out, rdpRecordingItem{

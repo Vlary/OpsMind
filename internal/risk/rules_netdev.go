@@ -320,6 +320,13 @@ func ClassifyNet(command string, brand NetBrand) Decision {
 	if strings.IndexByte(command, 0) >= 0 {
 		return netInvalidDecision(p, "command contains NUL byte")
 	}
+	// 网络设备一次只执行一条命令（契约 2.8 约定 2）：执行层把原文整体写入
+	// PTY，命令体内的换行会夹带第二条命令（`show version\nreload` 审查实测
+	// 经 netNormalize 的空白分词漏判 safe）。多行在设备 CLI 上没有合法用途，
+	// TrimSpace 后内部仍含 \r/\n 一律失败关闭为 forbidden。
+	if strings.ContainsAny(strings.TrimSpace(command), "\r\n") {
+		return netDecision(p, LevelForbidden, "MULTI_LINE", "newline could smuggle an extra device command", "")
+	}
 
 	words, normErr := netNormalize(p, command)
 	if normErr != "" {
@@ -332,14 +339,20 @@ func ClassifyNet(command string, brand NetBrand) Decision {
 
 	normalized := strings.Join(words, " ")
 
+	// 短语匹配只作用于 `|` 之前的命令体：`| include reload` 是过滤子句
+	// 参数（用户过滤输出里的 reload 字样是合法只读意图），不是命令词；
+	// 夹带形态（`show version | x | reload`）由 netSplitFilter 的全段
+	// 过滤校验拦下（filterOK=false → SAFE_READ 不命中 → DEFAULT_ASK）。
+	body, _, _ := netSplitFilter(words)
+
 	// forbidden 优先（任何 forbidden 命中不进入审批）。
-	if matchAnyPhrase(words, p.reloadWords) {
+	if matchAnyPhrase(body, p.reloadWords) {
 		return netDecision(p, LevelForbidden, "RELOAD", "device reload or power-off", normalized)
 	}
-	if matchAnyPhrase(words, p.factoryWords) {
+	if matchAnyPhrase(body, p.factoryWords) {
 		return netDecision(p, LevelForbidden, "FACTORY_RESET", "configuration erase or factory reset", normalized)
 	}
-	if matchAnyPhrase(words, p.bootWords) {
+	if matchAnyPhrase(body, p.bootWords) {
 		return netDecision(p, LevelForbidden, "BOOT_CHANGE", "boot image change", normalized)
 	}
 
@@ -351,16 +364,16 @@ func ClassifyNet(command string, brand NetBrand) Decision {
 	if netEnableMode(words, p) {
 		return netDecision(p, LevelNeedsApproval, "ENABLE_MODE", "privileged mode entry (secondary prompt)", normalized)
 	}
-	if matchAnyPhrase(words, p.confMode) {
+	if matchAnyPhrase(body, p.confMode) {
 		return netDecision(p, LevelNeedsApproval, "CONF_MODE", "configuration mode entry", normalized)
 	}
-	if matchAnyPhrase(words, p.saveWords) {
+	if matchAnyPhrase(body, p.saveWords) {
 		return netDecision(p, LevelNeedsApproval, "CONFIG_SAVE", "configuration persist, export or commit", normalized)
 	}
-	if matchAnyPhrase(words, p.loadWords) {
+	if matchAnyPhrase(body, p.loadWords) {
 		return netDecision(p, LevelNeedsApproval, "CONFIG_LOAD", "external configuration injection", normalized)
 	}
-	if matchAnyPhrase(words, p.captureWords) {
+	if matchAnyPhrase(body, p.captureWords) {
 		return netDecision(p, LevelNeedsApproval, "CAPTURE", "packet capture may expose cleartext credentials", normalized)
 	}
 
@@ -370,6 +383,11 @@ func ClassifyNet(command string, brand NetBrand) Decision {
 		return netDecision(p, LevelSafe, "SAFE_READ", "read-only view command", normalized)
 	}
 	if containsWord(p.pingWords, words[0]) && netLegalTail(words[1:]) {
+		// standard 门限下 safe 级免审直接执行，而 repeat/size/df-bit 类参数
+		// 放大后即是流量泛洪面：参数级校验不过的降人工审批（失败关闭）。
+		if reason := unsafeNetPingArgs(words[0], words[1:]); reason != "" {
+			return netDecision(p, LevelNeedsApproval, "DEFAULT_ASK", reason, normalized)
+		}
 		return netDecision(p, LevelSafe, "SAFE_PING", "network diagnostics", normalized)
 	}
 	for _, tpl := range p.factsTemplates {
@@ -487,22 +505,28 @@ func netUniquePrefix(lexicon []string, w string) (string, bool) {
 	return found, true
 }
 
-// matchAnyPhrase 判定词序列是否以任一短语开头（逐词相等；cisco `reload in`
-// 命中 ["reload"]）。
+// matchAnyPhrase 判定词序列是否**包含**任一短语（连续子序列、任意位置命中；
+// 逐词相等）。旧实现只匹配行首前缀，把 forbidden 动词续在只读命令尾部的
+// 形态（`show version reload`——netLegalTail 只查字符集，reload 是合法词，
+// 白名单前缀又命中）不命中（审查实测）；短语出现在任何位置都视为命中。
+// 只收紧不放宽：正常只读命令不含 reload/write erase 等短语句法，
+// `show running-config | include hostname` 不受影响。
 func matchAnyPhrase(words []string, list [][]string) bool {
 	for _, ph := range list {
 		if len(ph) == 0 || len(words) < len(ph) {
 			continue
 		}
-		match := true
-		for i := range ph {
-			if words[i] != ph[i] {
-				match = false
-				break
+		for start := 0; start+len(ph) <= len(words); start++ {
+			match := true
+			for i := range ph {
+				if words[start+i] != ph[i] {
+					match = false
+					break
+				}
 			}
-		}
-		if match {
-			return true
+			if match {
+				return true
+			}
 		}
 	}
 	return false
@@ -525,20 +549,31 @@ func netEnableMode(words []string, p *netProfile) bool {
 	return false
 }
 
-// netSplitFilter 把词序列按独立 `|` 切为命令体与过滤段；
-// hasFilter 表示携带 `|` 修饰符（其后首词必须是 begin/include/exclude/section）。
+// netSplitFilter 把词序列按独立 `|` 切为命令体与过滤段；hasFilter 表示携带
+// `|` 修饰符。旧实现只校验第一个 `|` 后的首词，串联过滤段（junos 支持
+// `| match x | count`）里第二个 `|` 之后可以夹带任意词——`| reload` 即向
+// 设备 CLI 注入第二条命令。因此每个 `|` 后的首词都必须是
+// begin/include/exclude/section，任一处不合法 filterOK=false（失败关闭；
+// `||` 归一成 `| |` 后第二个 `|` 后无动词，同样不通过）。
 func netSplitFilter(words []string) (body []string, filterOK, hasFilter bool) {
+	filterOK = true
 	for i, w := range words {
-		if w == "|" {
+		if w != "|" {
+			continue
+		}
+		if !hasFilter {
 			hasFilter = true
-			rest := words[i+1:]
-			if len(rest) >= 1 && containsWord(netFilterVerbs, rest[0]) {
-				filterOK = true
-			}
-			return words[:i], filterOK, true
+			body = words[:i]
+		}
+		if i+1 >= len(words) || !containsWord(netFilterVerbs, words[i+1]) {
+			filterOK = false
+			break
 		}
 	}
-	return words, true, false
+	if !hasFilter {
+		return words, true, false
+	}
+	return body, filterOK, true
 }
 
 // netLegalTail 判定参数词是否只含网络设备 CLI 常规字符（防白名单前缀被
@@ -555,6 +590,119 @@ func netLegalTail(words []string) bool {
 		}
 	}
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// SAFE_PING 参数级泛洪面校验
+// ---------------------------------------------------------------------------
+
+// SAFE_PING 在 standard 门限下免审直接执行，而 ping/traceroute 的次数/包长
+// 参数放大后即是流量泛洪面。以下上界按排障常规取值：次数 20（各家默认
+// 5 次，20 次足以判丢包率，再大基本是压测意图）；包长 1500 字节（以太网
+// 标准 MTU，再大即有意制造大包/分片流）。
+const (
+	netPingCountLimit = 20
+	netPingSizeLimit  = 1500
+)
+
+// netPingBannedWords 是免审形态禁止携带的参数词（任意位置命中即降审）：
+// DF 位与大包组合是经典 MTU 压测/泛洪形态；sweep/range 是 Cisco 变长包
+// 扫描；flood/rapid 是 Junos 不限速/高速发包；extended 会落入设备交互式
+// 扩展提示，自动化会话里行为不可控。
+var netPingBannedWords = map[string]bool{
+	"df-bit":          true, // cisco：IP 层不分片
+	"do-not-fragment": true, // junos：同 df-bit
+	"-d":              true, // h3c `-D`（不分片）小写归一后的形态
+	"sweep":           true,
+	"sweep-min":       true,
+	"sweep-max":       true,
+	"range":           true,
+	"flood":           true,
+	"rapid":           true,
+	"extended":        true,
+}
+
+// 次数/包长参数键（厂商 CLI 拼写并集；`-n` 为 Windows 风格次数，防御性
+// 收录——有值按上限校验，无值按拿不准降审）。probe 是 traceroute/tracert
+// 的每跳探测次数键，与 repeat 同一放大语义、同一上限（`probe 999999`
+// 审查实测漏判 safe）。
+var netPingCountKeys = map[string]bool{"repeat": true, "count": true, "-c": true, "-n": true, "probe": true}
+var netPingSizeKeys = map[string]bool{"size": true, "-s": true, "datagram-size": true, "packet-size": true}
+
+// netPingValueKeys 是不设上限、但必须成对带值的常规排障键（源地址/VRF/
+// 超时/TTL/间隔等）；值的字符集已由 netLegalTail 保证，这里只要求成对，
+// 缺值即拿不准降审。
+var netPingValueKeys = map[string]bool{
+	"source": true, "vrf": true, "routing-instance": true,
+	"timeout": true, "wait": true, "interval": true,
+	"ttl": true, "tos": true, "port": true, "pattern": true,
+	"-a": true, "-w": true, "-t": true, "-m": true, "-h": true, "-p": true, "-i": true,
+}
+
+// netPingFlagKeys 是无值标志键（numeric/detail/-q 等，不改变流量强度）。
+var netPingFlagKeys = map[string]bool{"numeric": true, "detail": true, "-q": true}
+
+// unsafeNetPingArgs 对 SAFE_PING（ping/traceroute/tracert）做泛洪面参数级
+// 校验，风格同 unsafeSafeReadArgs：返回非空表示降人工审批。免审只放行
+// 有界探测（单一目标、次数/包长在界内、无放大类参数）；解析不了的形态
+// 一律失败关闭降审。
+func unsafeNetPingArgs(cmd string, args []string) string {
+	trace := cmd == "traceroute" || cmd == "tracert"
+	targets := 0
+	for i := 0; i < len(args); i++ {
+		w := args[i]
+		// 华为/H3C tracert 的 -f 是 first-ttl（数值），ping 的 -f 是 DF 位，
+		// 语义按命令词区分；tracert -f 缺值/非数值同样拿不准降审。
+		if w == "-f" {
+			if !trace || i+1 >= len(args) {
+				return "ping -f sets the DF bit (flood enabler)"
+			}
+			if n, err := strconv.Atoi(args[i+1]); err != nil || n <= 0 {
+				return "traceroute -f first-ttl is not a positive number"
+			}
+			i++
+			continue
+		}
+		if netPingBannedWords[w] {
+			return "argument " + w + " amplifies traffic or drops to interactive mode"
+		}
+		if netPingCountKeys[w] || netPingSizeKeys[w] {
+			limit, what := netPingCountLimit, "repeat count"
+			if netPingSizeKeys[w] {
+				limit, what = netPingSizeLimit, "packet size"
+			}
+			if i+1 >= len(args) {
+				return "argument " + w + " has no value; cannot validate"
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n <= 0 || n > limit {
+				return what + " " + args[i+1] + " exceeds safe bound " + strconv.Itoa(limit) + " or is unparsable"
+			}
+			i++
+			continue
+		}
+		if netPingValueKeys[w] {
+			if i+1 >= len(args) {
+				return "argument " + w + " has no value; cannot validate"
+			}
+			i++
+			continue
+		}
+		if netPingFlagKeys[w] {
+			continue
+		}
+		// 其余词按目标地址处理；多次出现是无已知 CLI 语义的形态，宁降审。
+		targets++
+		if targets > 1 {
+			return "multiple free-form arguments; cannot confirm device syntax"
+		}
+	}
+	if targets == 0 {
+		// 无目标地址会落入设备交互式 ping/traceroute 提示（Cisco 无参 ping
+		// 即交互扩展模式），自动化会话里行为不可控。
+		return "no target address; device would enter interactive diagnostics"
+	}
+	return ""
 }
 
 // netSafeRead 判定 SAFE_READ：首词为厂商只读查看命令、子命令（`|` 之前）

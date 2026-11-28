@@ -313,17 +313,19 @@ describe('isSyntheticInternalFailure（冲刺 7）', () => {
 });
 
 // 第 9 轮走查 low：未配置 SMTP 时创建用户/重置密码恒 503。错误块必须
-// 告诉管理员要配置哪些环境变量（而不是只显示通用中文句 + 后端英文 detail）。
+// 告诉管理员要配置哪些环境变量（而不是只显示通用中文句 + 后端英文 detail）；
+// 密码策略批（契约 12.6）起再补第二条出路：主机侧 aiops user invite 离线建号。
 describe('DELIVERY_UNAVAILABLE 可操作指引（第 9 轮）', () => {
-  it('给出 AIOPS_SMTP_* 配置项与 README 章节，不再拼接后端英文原文', () => {
+  it('给出 AIOPS_SMTP_* 配置项与 aiops user invite 两条出路，不再拼接后端英文原文', () => {
     const text = describeFailure(
       makeFailure('DELIVERY_UNAVAILABLE', 'no delivery channel available'),
     );
     expect(text).toContain('AIOPS_SMTP_HOST');
     expect(text).toContain('AIOPS_SMTP_PORT');
     expect(text).toContain('AIOPS_SMTP_FROM');
-    expect(text).toContain('README');
+    expect(text).toContain('aiops user invite');
     expect(text).not.toContain('no delivery channel available');
+    expect(text).not.toContain('delivery unavailable');
   });
 
   it('投递失败（invite/reset delivery failed）同样只显示中文指引', () => {
@@ -346,5 +348,70 @@ describe('DELIVERY_UNAVAILABLE 可操作指引（第 9 轮）', () => {
         ),
       ),
     ).not.toContain('retry is safe');
+  });
+});
+
+// 密码策略批（契约 12.6）：后端把密码强度校验失败的具体中文原因放进
+// 400 VALIDATION_FAILED 的 message，前端不再套「表单校验未通过（…）」
+// 的笼统前缀，直接透出后端原因（弱口令表不复制到前端，以后端为准）。
+// 审批减负批修正：只有面向用户的 message（含中日韩文字 / 以「新密码」
+// 开头）才直接透出——后端 273 处校验失败几乎全是英文技术报错，原样
+// 上屏恢复「表单校验未通过（原因）」格式。
+describe('VALIDATION_FAILED 透出后端具体原因（密码策略批）', () => {
+  it('带具体原因的 message 直接展示，不加笼统前缀', () => {
+    expect(
+      describeFailure(makeFailure('VALIDATION_FAILED', '新密码不满足强度策略：长度至少 12 个字符')),
+    ).toBe('新密码不满足强度策略：长度至少 12 个字符');
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', '新密码不能与当前密码相同'))).toBe(
+      '新密码不能与当前密码相同',
+    );
+  });
+
+  it('英文技术报错不透出原样：恢复「表单校验未通过（原因）」格式', () => {
+    // 上一轮「有信息量就直接返回」的分支把 273 处英文校验报错（invalid
+    // host / invalid email / approval id must be a uuid …）全量上屏了。
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', 'invalid email'))).toBe(
+      '表单校验未通过（invalid email）',
+    );
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', 'invalid host'))).toBe(
+      '表单校验未通过（invalid host）',
+    );
+    expect(
+      describeFailure(makeFailure('VALIDATION_FAILED', 'approval id must be a uuid')),
+    ).toBe('表单校验未通过（approval id must be a uuid）');
+  });
+
+  it('含中日韩文字的 message 视为面向用户：直接透出', () => {
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', '服务器名称已存在'))).toBe(
+      '服务器名称已存在',
+    );
+  });
+
+  it('兜底短语（invalid argument / invalid request body）与空 message 仍回落中文映射', () => {
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', 'invalid argument'))).toBe(
+      '表单校验未通过',
+    );
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', 'invalid request'))).toBe(
+      '表单校验未通过',
+    );
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', 'invalid request body'))).toBe(
+      '表单校验未通过',
+    );
+    expect(describeFailure(makeFailure('VALIDATION_FAILED', ''))).toBe('表单校验未通过');
+  });
+});
+
+// 契约 12.8：admin/approver 邮箱冻结。后端 message 是英文长句，中文映射
+// 已完整表达，不拼接。
+describe('EMAIL_IMMUTABLE 中文文案（密码策略批）', () => {
+  it('只显示中文说明，忽略后端英文 message', () => {
+    expect(
+      describeFailure(
+        makeFailure(
+          'EMAIL_IMMUTABLE',
+          'email of admin/approver accounts cannot be changed; disable the account and create a new one',
+        ),
+      ),
+    ).toBe('管理员与审批者账号的邮箱不可修改；如需更换，请停用该账号后重新创建');
   });
 });

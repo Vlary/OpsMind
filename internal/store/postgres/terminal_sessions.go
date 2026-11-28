@@ -83,7 +83,7 @@ func (s terminalSessionStore) List(ctx context.Context, f store.InteractiveSessi
 		return nil, err
 	}
 	where := []string{"TRUE"}
-	args := make([]any, 0, 3)
+	args := make([]any, 0, 4)
 	if f.Status != "" {
 		args = append(args, string(f.Status))
 		where = append(where, fmt.Sprintf("t.status = $%d", len(args)))
@@ -91,6 +91,17 @@ func (s terminalSessionStore) List(ctx context.Context, f store.InteractiveSessi
 	if f.ServerID != "" {
 		args = append(args, f.ServerID)
 		where = append(where, fmt.Sprintf("t.server_id = $%d::uuid", len(args)))
+	}
+	// 契约 12.3 第 4 条：归属过滤在 SQL 内、LIMIT 之前完成——先 LIMIT 再在
+	// Go 侧过滤会让他人会话占满窗口，本人的列表为空。
+	if f.UserID != "" {
+		args = append(args, f.UserID)
+		where = append(where, fmt.Sprintf("t.user_id = $%d::uuid", len(args)))
+	}
+	// 00017：按来源授权过滤（撤销授权后关闭其建立的会话用）。
+	if f.GrantID != "" {
+		args = append(args, f.GrantID)
+		where = append(where, fmt.Sprintf("t.grant_id = $%d::uuid", len(args)))
 	}
 	args = append(args, n)
 	query := `SELECT ` + terminalSessionColumns + terminalSessionFrom + `

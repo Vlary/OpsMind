@@ -78,9 +78,11 @@ func (s userStore) List(ctx context.Context, limit int) ([]store.User, error) {
 }
 
 func (s userStore) Create(ctx context.Context, p store.CreateUserParams) (store.User, error) {
+	// 空角色兜底 auditor（与迁移 00013 的列默认一致，失败关闭）：漏传角色
+	// 只会得到只读治理身份，不会静默获得 execute:write。
 	role := p.Role
 	if role == "" {
-		role = store.RoleOperator
+		role = store.RoleAuditor
 	}
 	if !role.Valid() {
 		return store.User{}, store.ErrInvalid
@@ -94,7 +96,7 @@ func (s userStore) Create(ctx context.Context, p store.CreateUserParams) (store.
 		p.MustChangePassword, ptrOrNil(p.CreatedBy)))
 }
 
-// Update 更新角色/启停/展示名。
+// Update 更新角色/启停/展示名/邮箱（email 非 nil 时整体替换）。
 //
 // 守卫顺序（契约 12.3 第 14 条）：先在同一事务上取
 // pg_advisory_xact_lock(hashtext('rbac.admin_guard'))，再读取目标当前行并
@@ -358,4 +360,22 @@ func (s userStore) RevokeUnusedInvites(ctx context.Context, username string, at 
 		return 0, mapError(err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// HasInviteFromCreatorIP 报告 username 是否存在「创建者为他人、creator_ip
+// 非空且等于 ip」的 invite token 记录（含已使用/已过期——登录告警要覆盖
+// 历史邀请）。这是契约 12.5「受邀者兑换后从与创建者相同 IP 登录写 warning」
+// 的唯一查询点：auth 同 IP 告警经窄接口断言调用，不进 UserStore 核心接口
+// （避免所有测试 fake 跟着扩方法）。
+func (s userStore) HasInviteFromCreatorIP(ctx context.Context, username, ip string) (bool, error) {
+	var ok bool
+	err := s.q.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM user_tokens t
+			JOIN users u ON u.username = t.username
+			WHERE t.kind = 'invite' AND t.username = $1
+			  AND t.creator_ip <> '' AND t.creator_ip = $2
+			  AND (t.created_by IS NULL OR t.created_by <> u.id)
+		)`, username, ip).Scan(&ok)
+	return ok, mapError(err)
 }

@@ -51,7 +51,8 @@ type Approval = components['schemas']['Approval'];
 type ApprovalExecution = components['schemas']['ApprovalExecution'];
 
 export interface DecisionOutcome {
-  kind: 'success' | 'failed' | 'denied';
+  /** neutral：审批已批准但没有执行结果可展示（轮询回填/chat 形状），不得渲染成功色。 */
+  kind: 'success' | 'failed' | 'denied' | 'neutral';
   message: string;
 }
 
@@ -75,10 +76,30 @@ export function describeDecisionOutcome(
   if (approval?.status === 'denied') {
     return { kind: 'denied', message: '已拒绝，命令未执行' };
   }
+  // 审批减负批：pending 轮询（GET /api/approvals/{id}）回填的过期审批此前
+  // 落「审批未生效（expired）」——与全站「已过期」措辞
+  //（components/approvalStatus.ts）不一致，且「已批准并已执行」后的 approved
+  // 无 execution 时按下方「已批准」口径展示。
+  if (approval?.status === 'expired') {
+    return { kind: 'denied', message: '已过期，命令未执行' };
+  }
   if (approval && approval.status !== 'approved') {
     return { kind: 'denied', message: `审批未生效（${approval.status}）` };
   }
+  // 审批减负批（H2）：console/batch 批准即服务端同步执行，但执行失败
+  // 不回滚审批状态，失败信息只在 decide 响应里（internal/httpapi/
+  // approvals.go）——经 GET /api/approvals/{id} 轮询回填（与 chat 形状
+  // 兜底）拿不到执行结果，不得宣称成功（绿色「已批准」会让发起人误以为
+  // 变更已生效）：中性口径如实说明，执行结果以容器列表为准。
+  // chat/terminal/policy 无同步执行回执语义，维持「已批准」状态文案
+  //（approvalOutcome 第 8 轮口径依赖本分支）。
   if (!execution) {
+    if (approval?.source === 'console' || approval?.source === 'batch') {
+      return {
+        kind: 'neutral',
+        message: '审批已批准，服务端已尝试执行；执行结果请以容器列表为准',
+      };
+    }
     return { kind: 'success', message: '已批准' };
   }
   if (execution.exit_code === 0) {
@@ -104,8 +125,8 @@ export function describeDecisionOutcome(
  * 命令区标签按弹窗阶段取文案（p4 sprint 5，walk5）：confirm（审批未创建）
  * 预告「将申请执行的命令」；pending「待执行命令」；result 已决——命令已
  * 真正下发过（批准路径，含 exit 非 0 的执行失败）是「已执行命令」，denied
- * 从未执行是「未执行命令」（与 describeDecisionOutcome 的「已拒绝，命令
- * 未执行」同口径，不得宣称已执行）。
+ * /expired 从未执行是「未执行命令」（与 describeDecisionOutcome 的「已
+ * 拒绝/已过期，命令未执行」同口径，不得宣称已执行）。
  */
 export function commandSectionLabel(
   stage: 'confirm' | 'pending' | 'result',
@@ -125,7 +146,13 @@ export function commandSectionLabel(
   if (stage === 'pending') {
     return '待执行命令';
   }
-  return approval !== null && approval.status === 'denied' ? '未执行命令' : '已执行命令';
+  // L1（审批减负批）：denied 与 expired 都从未执行——轮询回填的过期审批
+  // 此前落「已执行命令」，与同屏 outcome 的「已过期，命令未执行」矛盾；
+  // approved（含执行失败）命令确已下发，仍称「已执行命令」（失败细节由
+  // outcome 展示）；approval=null 的直执行分支同样已执行。
+  const neverExecuted =
+    approval !== null && (approval.status === 'denied' || approval.status === 'expired');
+  return neverExecuted ? '未执行命令' : '已执行命令';
 }
 
 /**
@@ -139,4 +166,30 @@ export function previewContainerCommand(
   action: string,
 ): string {
   return `${runtime} ${action} ${containerId}`;
+}
+
+/**
+ * 轮询终态的通知门（H1 回归锁，审批减负批）：pending 轮询拿到终态后
+ * onDecided 失效容器列表查询 → 父组件重渲染 → 传给弹窗的回调引用变化，
+ * effect 随之重跑。旧实现无去重，polledResolved 持续为真时每次重跑都再
+ * 失效一次——「失效-重取」自持循环，用户不关弹窗就对目标服务器持续发起
+ * 远程容器列表命令。门记录已通知过的审批 id：同一审批只在首次到达终态时
+ * 放行一次，effect 重跑与后续渲染都不再通知。纯逻辑 node 直测。
+ */
+export interface DecisionNotifyGate {
+  /** 终态审批 id 首次到达返回 true；空值与已通知过的 id 返回 false。 */
+  shouldNotify(approvalId: string | null | undefined): boolean;
+}
+
+export function createDecisionNotifyGate(): DecisionNotifyGate {
+  const notified = new Set<string>();
+  return {
+    shouldNotify(approvalId) {
+      if (!approvalId || notified.has(approvalId)) {
+        return false;
+      }
+      notified.add(approvalId);
+      return true;
+    },
+  };
 }

@@ -66,7 +66,55 @@ describe('toForbiddenResponse：403 归一化', () => {
       'COMMAND_FORBIDDEN',
       'PASSWORD_CHANGE_REQUIRED',
       'SELF_REDEEM_FORBIDDEN',
+      'TERMINAL_APPROVAL_REQUIRED',
     ]) {
+      const original = new Response(
+        JSON.stringify({ error: { code, message: 'specific', request_id: 'r' } }),
+        { status: 403 },
+      );
+      expect(await toForbiddenResponse(original), code).toBe(original);
+    }
+  });
+
+  // 00017 防回归：终端/RDP 授权模型改造时，TERMINAL_APPROVAL_REQUIRED（没有
+  // 有效授权时开会话的 403）曾被归一化成通用 FORBIDDEN「无权访问」，导致
+  // 终端/桌面页的「申请授权」按钮（以该码为渲染条件）永远不出现。这里把
+  // 后端实际以 403 状态写出的专用错误码整理成手写清单，逐个断言原样透传
+  // ——后端再新增专用 403 码时必须同步补进本清单与 client.ts 的
+  // SPECIFIC_FORBIDDEN_CODES，缺一个本用例即失败。
+  //
+  // 清单来源（后端守卫/处理器中显式写 403 的位置，2026-11 核对）：
+  // - internal/authz/middleware.go / guards.go：ORIGIN_FORBIDDEN（Origin 守卫）、
+  //   FORBIDDEN（通用权限拒绝，应归一化，不在本清单）；
+  // - internal/apierr/error.go Status()：COMMAND_FORBIDDEN、APPROVAL_DENIED
+  //   （APPROVAL_DENIED 仅为 store 状态/agent 工具错误码，全仓无 HTTP 写出点，
+  //   不列入）；
+  // - internal/httpapi/approvals.go：APPROVAL_SELF_DECISION；
+  // - internal/httpapi/conversation_handlers.go：APPROVAL_MODE_WIDENING_FORBIDDEN；
+  // - internal/httpapi/middleware.go、term_handlers.go、rdp_handlers.go：
+  //   PASSWORD_CHANGE_REQUIRED；
+  // - internal/httpapi/auth_handlers.go：SELF_REDEEM_FORBIDDEN；
+  // - internal/httpapi/grant_handlers.go：TERMINAL_APPROVAL_REQUIRED、
+  //   TERMINAL_GRANT_KIND_MISMATCH；
+  // - internal/httpapi/users_handlers.go：EMAIL_IMMUTABLE（管理员/审批者邮箱
+  //   冻结；不在 openapi.yaml ErrorCode 枚举内，但后端实际以 403 返回）；
+  // - TOOL_FORBIDDEN：仅 agent 工具错误码（agent/runner.go），无 HTTP 写出点，
+  //   前端名单既有条目防御性保留，列入清单以保证白名单不被误删。
+  const BACKEND_SPECIFIC_FORBIDDEN_CODES = [
+    'ORIGIN_FORBIDDEN',
+    'APPROVAL_SELF_DECISION',
+    'APPROVAL_MODE_WIDENING_FORBIDDEN',
+    'COMMAND_FORBIDDEN',
+    'PASSWORD_CHANGE_REQUIRED',
+    'SELF_REDEEM_FORBIDDEN',
+    'TERMINAL_APPROVAL_REQUIRED',
+    'TERMINAL_GRANT_KIND_MISMATCH',
+    'EMAIL_IMMUTABLE',
+    'TOOL_FORBIDDEN',
+  ];
+
+  it('后端实际使用的专用 403 码全部原样透传（缺一个即失败）', async () => {
+    for (const code of BACKEND_SPECIFIC_FORBIDDEN_CODES) {
       const original = new Response(
         JSON.stringify({ error: { code, message: 'specific', request_id: 'r' } }),
         { status: 403 },

@@ -6,6 +6,8 @@
 // - 连接/断开状态显示；剪贴板（双向）与全屏按钮；空闲提示；
 // - .guac 录制只在回放页展示元数据与下载，本页不做回放入口；
 // - 卸载：client.disconnect（内部关 WS）与键鼠/display 全量清理。
+// 00017 授权模型与终端页同构（../term/grantFlow 共用纯函数）：申请带理由、
+// 批准后长期有效直到管理员撤销；管理员可在本页查看/撤销全部用户的授权。
 
 import {
   DesktopOutlined,
@@ -19,6 +21,7 @@ import {
   Button,
   Card,
   Flex,
+  Form,
   Input,
   Modal,
   Select,
@@ -39,6 +42,7 @@ import { AdminLoading, QueryErrorState } from '../../components/admin/AdminState
 import { message } from '../../components/antdMessage';
 import {
   ApiRequestError,
+  describeFailure,
   failureFromError,
   toApiFailure,
   writeHeaders,
@@ -46,7 +50,22 @@ import {
 } from '../../components/admin/apiError';
 import { formatDateTime } from '../../components/admin/format';
 import PageHeader from '../../components/PageHeader';
+import { hasAnyPermission, PERMS } from '../../lib/rbacPermissions';
+import { useMe } from '../auth/useMe';
 import { formatBytes, formatDurationClock } from '../term/format';
+import {
+  clearStoredGrantApprovalId,
+  countReasonChars,
+  describeGrantAlreadyHeld,
+  describeSessionConflict,
+  grantRefetchIntervalMs,
+  GRANT_REASON_MAX,
+  hasGrantForServer,
+  isGrantAnchorOwner,
+  readStoredGrantApprovalId,
+  storeGrantApprovalId,
+} from '../term/grantFlow';
+import GrantAdminPanel from '../term/GrantAdminPanel';
 import { markSessionEnded, SESSION_END_REFETCH_DELAY_MS } from '../term/sessionList';
 import { describeTermFailure } from '../term/termCodes';
 import {
@@ -76,15 +95,18 @@ const RDP_DPI = 96;
  * 时旧会话还在异步收尾（rdpx bridge 停止+封盘+关行，日志
  * "bridge goroutines did not stop in time"，实测约 2.3s），通用文案
  * 「该服务器已有活动 RDP 会话（server already has an active rdp
- * session）」会让刚断开的用户困惑——补充收尾时序的解释；第 4 轮走查
- * medium 起服务端 409 不再消耗 grant，文案明确「本次授权未被消耗、
- * 无需重新申请」，避免运维误以为要再找审批人。
- * 其余错误码回落 describeTermFailure。
+ * session）」会让刚断开的用户困惑——补充收尾时序的解释。00017：错误体带
+ * holder_display_name 时点名占用者；授权已无「消费」概念，不再解释
+ * 授权未被消耗。其余错误码回落 describeTermFailure。
  */
 // eslint-disable-next-line react-refresh/only-export-components -- 纯函数导出供单测
 export function describeRdpCreateFailure(failure: ApiFailure): string {
+  const conflict = describeSessionConflict('rdp', failure);
+  if (conflict !== null) {
+    return conflict;
+  }
   if (failure.code === 'RDP_SESSION_EXISTS') {
-    return '该服务器已有活动 RDP 会话；若您刚断开上一会话，通常数秒内完成收尾。本次授权未被消耗，关闭现有会话后可直接重试（无需重新申请）。';
+    return '该服务器已有活动 RDP 会话；若您刚断开上一会话，通常数秒内完成收尾，请稍候重试。';
   }
   return describeTermFailure(failure);
 }
@@ -137,9 +159,26 @@ export default function RdpPage() {
   const [active, setActive] = useState<RdpSession | null>(null);
   const [state, setState] = useState<RdpSessionState | null>(null);
   const [createError, setCreateError] = useState<ApiFailure | null>(null);
-  // 00012：JIT RDP grant（与终端同流程：申请 → 他人批准 → 单次消费）。
-  const [grantApprovalId, setGrantApprovalId] = useState<string | null>(null);
-  const [grantServerId, setGrantServerId] = useState<string | null>(null);
+  // 00017：JIT RDP 授权（与终端同流程，../term/grantFlow 共用）：申请带理由
+  // → 他人批准 → 长期有效直到管理员撤销。审批 id 存 sessionStorage，刷新后
+  // 按 id 恢复申请状态；startedAt 是本轮轮询的起点（有界轮询的窗口计时）。
+  const meQuery = useMe();
+  const permissions = meQuery.data?.permissions ?? [];
+  // M4（走查 medium）：申请锚点按用户隔离——恢复/展示/清理都要当前用户 id。
+  const currentUserId = meQuery.data?.user.id ?? '';
+  const [grantTracking, setGrantTracking] = useState<{ id: string; startedAt: number } | null>(
+    () => {
+      const stored = readStoredGrantApprovalId('rdp', currentUserId);
+      return stored === null ? null : { id: stored, startedAt: Date.now() };
+    },
+  );
+  const grantTrackingId = grantTracking?.id ?? null;
+  const [grantModalOpen, setGrantModalOpen] = useState(false);
+  const [grantForm] = Form.useForm<{ reason: string }>();
+  const [grantError, setGrantError] = useState<string | null>(null);
+  // 撤销授权需要 user:write（管理员），与服务端 DELETE /api/rdp/grants/{id}
+  // 的权限收敛一致；权限按按钮隐藏，越权请求仍由服务端拒绝。
+  const canManageGrants = hasAnyPermission(permissions, [PERMS.usersWrite]);
   const [clipboardOpen, setClipboardOpen] = useState(false);
   const [clipboardDraft, setClipboardDraft] = useState('');
   const stageRef = useRef<HTMLDivElement>(null);
@@ -178,34 +217,57 @@ export default function RdpPage() {
   const effectiveServerId = serverId ?? windowsServers[0]?.id ?? null;
 
   const grantMutation = useMutation({
-    mutationFn: async (targetServerId: string) => {
+    mutationFn: async (input: { serverId: string; reason: string }) => {
       const { data, error, response } = await api.POST('/api/rdp/grants', {
         params: { header: writeHeaders() },
-        body: { server_id: targetServerId },
+        body: { server_id: input.serverId, reason: input.reason },
       });
       if (error) {
         throw new ApiRequestError(toApiFailure(error, response));
       }
       return data;
     },
-    onSuccess: (data, targetServerId) => {
-      setGrantApprovalId(data?.approval?.id ?? null);
-      setGrantServerId(targetServerId);
-      message.info('RDP 授权已提交，等待另一位审批者批准。');
+    onSuccess: (data) => {
+      const approvalId = data?.approval?.id ?? null;
+      if (approvalId) {
+        storeGrantApprovalId('rdp', approvalId, currentUserId);
+        setGrantTracking({ id: approvalId, startedAt: Date.now() });
+      }
+      setGrantModalOpen(false);
+      grantForm.resetFields();
+      message.info('RDP 授权申请已提交，等待审批者批准；批准后长期有效，管理员可随时撤销。');
     },
-    onError: (error) => setCreateError(failureFromError(error)),
+    onError: (error) => {
+      const failure = failureFromError(error);
+      // 同一用户对同一服务器已有有效授权：409 在表单内给可操作提示
+      //（引导直接开会话），不再让用户重填理由。
+      // M2（走查 medium）：「已有授权」（CONFLICT）与降级模式
+      // NO_SECOND_APPROVER 同为 409，按错误码区分——否则后者被误报成
+      // 「你已有该服务器的授权」。
+      if (failure.status === 409 && failure.code === 'CONFLICT') {
+        setGrantError(describeGrantAlreadyHeld('rdp'));
+        return;
+      }
+      setGrantError(describeFailure(failure));
+    },
   });
 
   const grantQuery = useQuery({
-    queryKey: ['approvals', 'grant', 'rdp', grantApprovalId],
-    enabled: grantApprovalId !== null,
-    refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      return status === 'pending' ? 3000 : false;
-    },
+    queryKey: ['approvals', 'grant', 'rdp', grantTrackingId],
+    enabled: grantTrackingId !== null,
+    // M3（走查 medium）：有界轮询改为「5s×5 分钟 → 20s 降频 → 审批窗口
+    // （expires_at+宽限）到点停止」，与 TermPage 同一纯函数口径。
+    refetchInterval: (query) =>
+      grantRefetchIntervalMs(
+        query.state.data?.status,
+        Date.now() - (grantTracking?.startedAt ?? 0),
+        grantTracking === null || query.state.data === undefined
+          ? null
+          : new Date(query.state.data.expires_at).getTime() - grantTracking.startedAt,
+      ),
     queryFn: async () => {
       const { data, error, response } = await api.GET('/api/approvals/{id}', {
-        params: { path: { id: grantApprovalId ?? '' } },
+        params: { path: { id: grantTrackingId ?? '' } },
       });
       if (error) {
         throw new ApiRequestError(toApiFailure(error, response));
@@ -215,16 +277,90 @@ export default function RdpPage() {
   });
 
   const grantApproved = grantQuery.data?.status === 'approved';
-  const grantRejected =
-    grantQuery.data?.status === 'denied' || grantQuery.data?.status === 'expired';
+  const grantDenied = grantQuery.data?.status === 'denied';
+  const grantExpired = grantQuery.data?.status === 'expired';
+  const grantSettled = grantApproved || grantDenied || grantExpired;
+  // L1（走查 low）：404/403 表示审批确实不存在或无权查看（已清理等）——
+  // 此时清锚点；网络/服务端错误可能是瞬时故障，保留锚点等自动重试。
+  const grantGone =
+    grantQuery.error instanceof ApiRequestError &&
+    (grantQuery.error.failure.status === 404 || grantQuery.error.failure.status === 403);
+  // 有界轮询的到点提示需要一个随时间前进的「当前时刻」（render 期禁止
+  // 直接调 Date.now()）：仅在有申请跟踪时开 1s 心跳（ApprovalCard 同模式）。
+  const [now, setNow] = useState(() => Date.now());
+  // L2（走查 low）：到点判定与 refetchInterval 同一纯函数口径——到点后
+  // 心跳一并停掉（活动远程桌面期间每秒重渲染没有意义）。
+  const grantPollExhausted =
+    grantQuery.data?.status === 'pending' &&
+    grantTracking !== null &&
+    grantRefetchIntervalMs(
+      'pending',
+      now - grantTracking.startedAt,
+      new Date(grantQuery.data.expires_at).getTime() - grantTracking.startedAt,
+    ) === false;
+  useEffect(() => {
+    const startedAt = grantTracking?.startedAt;
+    if (startedAt === undefined || grantQuery.data?.status !== 'pending') {
+      return undefined;
+    }
+    // 审批窗口到期时刻相对本轮轮询起点（毫秒）；数据未到时 null——降频继续。
+    const deadlineFromStart =
+      grantQuery.data === undefined
+        ? null
+        : new Date(grantQuery.data.expires_at).getTime() - startedAt;
+    const timer = window.setInterval(() => {
+      const tick = Date.now();
+      // L2：到点（与 refetchInterval 同一判定）后心跳停摆——活动远程桌面
+      // 期间每秒重渲染没有意义；`now` 冻结在最后值（exhausted 提示已定形）。
+      if (grantRefetchIntervalMs('pending', tick - startedAt, deadlineFromStart) === false) {
+        window.clearInterval(timer);
+        return;
+      }
+      setNow(tick);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [grantTracking?.startedAt, grantQuery.data?.status, grantQuery.data]);
+
+  // 申请状态终态收敛（对齐 TermPage）：批准 → 失效可用授权列表；拒绝/过期/
+  // 读取失败 → 清掉 sessionStorage 锚点。批准后同样清除：长期有效授权由
+  // GET /api/rdp/grants 自身可见。
+  // M4：读回的审批不属于当前用户（同标签页换人登录后的残留锚点）时，
+  // 展示被 grantApprovalId 门控，这里把存储锚点清掉。
+  const grantOwned =
+    grantQuery.data === undefined || isGrantAnchorOwner(grantQuery.data, currentUserId);
+  const grantApprovalId = grantOwned ? grantTrackingId : null;
+  useEffect(() => {
+    if (grantTrackingId === null) {
+      return;
+    }
+    if (grantQuery.data !== undefined && !isGrantAnchorOwner(grantQuery.data, currentUserId)) {
+      clearStoredGrantApprovalId('rdp');
+      return;
+    }
+    // L1：终态或确实不存在/无权查看（404/403）才清锚点；网络/服务端错误
+    // 可能是瞬时故障，保留锚点等轮询恢复。
+    if (grantSettled || grantGone) {
+      clearStoredGrantApprovalId('rdp');
+    }
+    if (grantApproved) {
+      void queryClient.invalidateQueries({ queryKey: ['rdp', 'available-grants'] });
+    }
+  }, [currentUserId, grantApproved, grantGone, grantQuery.data, grantSettled, grantTrackingId, queryClient]);
 
   // 第 2 轮走查（low）：他人批准后审批队列里该行消失，发起人侧此前没有
-  // 「你有 1 条已批准、30 分钟内有效的授权」入口。这里读 GET /api/rdp/grants
-  // （只返回本人 approved + 未消费 + 未过期）。
+  // 「你有 1 条已批准的授权」入口。这里读 GET /api/rdp/grants（00017：返回
+  // 本人全部有效授权，长期有效直到撤销）。
   const availableGrantsQuery = useQuery({
-    queryKey: ['rdp', 'available-grants'],
+    // H1（走查 high）：管理员视图返回全部用户的有效授权——按发起人过滤到
+    // 本人（后端对非管理员忽略该参数）；否则管理员看到的是他人授权，
+    // 「你已有该服务器的授权」误判会让管理员无法申请。key 带用户 id：
+    // 换人登录后按人重取。
+    queryKey: ['rdp', 'available-grants', currentUserId],
+    enabled: currentUserId !== '',
     queryFn: async () => {
-      const { data, error, response } = await api.GET('/api/rdp/grants', {});
+      const { data, error, response } = await api.GET('/api/rdp/grants', {
+        params: { query: { requested_by: currentUserId } },
+      });
       if (error) {
         throw new ApiRequestError(toApiFailure(error, response));
       }
@@ -233,25 +369,11 @@ export default function RdpPage() {
     refetchInterval: 15_000,
   });
   const availableGrants = availableGrantsQuery.data ?? [];
-  // 主「连接」按钮保持既有交互：只回传本页刚批准的那条（服务端在 id 为空
-  // 时消费该服务器上最新一条已批准 grant）。授权提示卡另带显式 grant_id。
-  const approvedGrantIdFor = (targetServerId: string | null): string | undefined =>
-    targetServerId && grantApproved && grantServerId === targetServerId && grantApprovalId
-      ? grantApprovalId
-      : undefined;
-  // 该服务器上最早到期的一条可用授权（后端已按 grant_expires_at 升序）。
-  const earliestGrantIdFor = (targetServerId: string | null): string | undefined =>
-    targetServerId
-      ? availableGrants.find((grant) => grant.server_id === targetServerId)?.id
-      : undefined;
+  // 已有该服务器的本人有效授权：申请前直接引导开会话，不让用户填完理由再吃 409。
+  const hasGrantForSelected = hasGrantForServer(availableGrants, effectiveServerId, currentUserId);
 
   const createMutation = useMutation({
-    mutationFn: async (target: {
-      serverId: string;
-      width: number;
-      height: number;
-      grantId?: string;
-    }) => {
+    mutationFn: async (target: { serverId: string; width: number; height: number }) => {
       const { data, error, response } = await api.POST('/api/rdp/sessions', {
         params: { header: writeHeaders() },
         body: {
@@ -259,7 +381,6 @@ export default function RdpPage() {
           width: target.width,
           height: target.height,
           dpi: RDP_DPI,
-          grant_id: target.grantId ?? '',
         },
       });
       if (error) {
@@ -270,7 +391,6 @@ export default function RdpPage() {
     onSuccess: async (created) => {
       setCreateError(null);
       setState(null);
-      setGrantApprovalId(null);
       setActive(created.session);
       await queryClient.invalidateQueries({ queryKey: qk.rdpSessions({}) });
     },
@@ -280,9 +400,9 @@ export default function RdpPage() {
       // 409 场景（对齐 TermPage）：断开后立刻「新建会话」时，服务端
       // bridge 停止+封盘+关行是异步收尾，旧会话仍占位（契约 5.14 同
       // 服务器单会话）。失效会话列表让用户看到占用中的行；文案
-      // （describeRdpCreateFailure）引导稍候重试，不自动重发——无法
-      // 区分占用者是自己残留还是他人会话，自动重试会对他人会话反复
-      // 打请求。
+      // （describeRdpCreateFailure）点名占用者（错误体带
+      // holder_display_name 时）或引导稍候重试，不自动重发——自动重试
+      // 会对他人会话反复打请求。
       if (failure.code === 'RDP_SESSION_EXISTS') {
         void queryClient.invalidateQueries({ queryKey: qk.rdpSessions({}) });
       }
@@ -346,29 +466,18 @@ export default function RdpPage() {
     }, SESSION_END_REFETCH_DELAY_MS);
   }, [ended, active, queryClient]);
 
-  const connectWith = (serverId: string, grantId: string | undefined) => {
+  // 00017：请求不再携带 grant_id，服务端按「当前用户 + 服务器 + rdp 类型」
+  // 查找有效授权（找不到 403 TERMINAL_APPROVAL_REQUIRED）。
+  const connectWith = (targetServerId: string) => {
     const { width, height } = parseResolution(resolution);
-    createMutation.mutate({
-      serverId,
-      width,
-      height,
-      ...(grantId !== undefined ? { grantId } : {}),
-    });
+    createMutation.mutate({ serverId: targetServerId, width, height });
   };
 
   const handleConnect = () => {
     if (!effectiveServerId) {
       return;
     }
-    connectWith(effectiveServerId, approvedGrantIdFor(effectiveServerId));
-  };
-
-  // 授权提示卡：显式消费该服务器上最早到期的那条 grant。
-  const handleConnectWithGrant = (grantId: string | undefined) => {
-    if (!effectiveServerId) {
-      return;
-    }
-    connectWith(effectiveServerId, grantId);
+    connectWith(effectiveServerId);
   };
 
   const handleFullscreen = useCallback(() => {
@@ -391,6 +500,10 @@ export default function RdpPage() {
   const serverOptions = useMemo(
     () => buildRdpServerOptions(serversQuery.data ?? []),
     [serversQuery.data],
+  );
+  const selectedRdpServer = useMemo(
+    () => windowsServers.find((server) => server.id === effectiveServerId) ?? null,
+    [windowsServers, effectiveServerId],
   );
 
   const columns: TableColumnsType<RdpSession> = [
@@ -461,6 +574,9 @@ export default function RdpPage() {
             onClick={() => {
               void queryClient.invalidateQueries({ queryKey: qk.rdpSessions({}) });
               void queryClient.invalidateQueries({ queryKey: qk.servers });
+              // M3（走查 medium）：轮询到点暂停后，「刷新」重启本轮轮询窗口
+              // 恢复查询（startedAt 重置即回到 5s 快轮询）。
+              setGrantTracking((t) => (t === null ? t : { ...t, startedAt: Date.now() }));
             }}
           >
             刷新
@@ -476,7 +592,11 @@ export default function RdpPage() {
               placeholder="选择 Windows 服务器"
               value={effectiveServerId ?? undefined}
               options={serverOptions}
-              onChange={(value) => setServerId(value ?? null)}
+              onChange={(value) => {
+                setServerId(value ?? null);
+                // L3（走查 low）：切换服务器后旧的开会话错误不再适用，随切换清除。
+                setCreateError(null);
+              }}
               loading={serversQuery.isLoading}
               aria-label="选择 Windows 服务器"
               // 同 TermPage：资产量级无需虚拟化，避免底部选项缺 DOM
@@ -508,7 +628,9 @@ export default function RdpPage() {
               title={`当前会话分辨率 ${active.width}×${active.height}（dpi ${active.dpi}）。RDP 不支持运行中调整分辨率；浏览器窗口变化由画面自动缩放适配。`}
             />
           ) : null}
-          {createError ? (
+          {/* L3（走查 low）：403 申请横幅只在「尚无本人有效授权」时显示——
+              授权到达（轮询批准/列表出现本人授权）后旧错误已无意义。 */}
+          {createError !== null && !hasGrantForSelected && !grantApproved ? (
             <Alert
               type="error"
               showIcon
@@ -517,9 +639,17 @@ export default function RdpPage() {
                 createError.code === 'TERMINAL_APPROVAL_REQUIRED' ? (
                   <Button
                     size="small"
-                    loading={grantMutation.isPending}
                     disabled={!effectiveServerId}
-                    onClick={() => effectiveServerId && grantMutation.mutate(effectiveServerId)}
+                    onClick={() => {
+                      // 已有该服务器的有效授权（列表晚到）：直接引导开会话，
+                      // 不让用户填完理由再吃 409。
+                      if (hasGrantForSelected) {
+                        message.info('你已有该服务器的 RDP 授权，可直接连接桌面。');
+                        return;
+                      }
+                      setGrantError(null);
+                      setGrantModalOpen(true);
+                    }}
                   >
                     申请 RDP 授权
                   </Button>
@@ -527,39 +657,125 @@ export default function RdpPage() {
               }
             />
           ) : null}
-          {grantApprovalId && !grantApproved && !grantRejected ? (
-            <Alert type="info" showIcon title="RDP 授权审批中，批准后请点击「打开桌面」。" />
+          {grantApprovalId && grantQuery.data?.status === 'pending' ? (
+            <Alert
+              type="info"
+              showIcon
+              data-testid="rdp-grant-pending"
+              title="RDP 授权申请审批中，批准后即可连接桌面。"
+              description="授权经他人批准后长期有效，管理员可随时撤销。本页自动查询审批状态：前 5 分钟每 5 秒一次，之后每 20 秒一次，至审批窗口结束；长时间无进展可点页头「刷新」恢复查询。"
+            />
           ) : null}
-          {grantRejected ? (
-            <Alert type="warning" showIcon title="RDP 授权未获批准，请重新申请。" />
+          {grantPollExhausted ? (
+            <Alert
+              type="warning"
+              showIcon
+              title="申请仍在等待审批（自动查询已暂停）"
+              description="该申请的审批窗口已到期；若已被批准，「你有已批准授权」提示会自动出现。点页头「刷新」可重新开始查询审批状态。"
+            />
           ) : null}
-          {/* 第 2 轮走查（low）：已批准、待消费的 RDP 授权在审批队列里不再
-              可见，发起人侧需要明确入口。 */}
+          {grantDenied ? (
+            <Alert
+              type="warning"
+              showIcon
+              data-testid="rdp-grant-denied"
+              title="RDP 授权申请未获批准，可重新申请。"
+              description={grantQuery.data?.note ? `审批者备注：${grantQuery.data.note}` : undefined}
+            />
+          ) : null}
+          {grantExpired ? (
+            <Alert type="warning" showIcon title="RDP 授权申请已过期，请重新申请。" />
+          ) : null}
+          {grantApproved ? (
+            <Alert
+              type="success"
+              showIcon
+              data-testid="rdp-grant-approved"
+              title="RDP 授权已批准，选中该服务器后点「连接」即可开会话。"
+            />
+          ) : null}
+          {/* 第 2 轮走查（low）：已批准的 RDP 授权在审批队列里不再可见，
+              发起人侧需要明确入口。00017：授权长期有效直到撤销。 */}
           {availableGrants.length > 0 ? (
             <Alert
               type="success"
               showIcon
               data-testid="rdp-available-grants"
-              title={`你有 ${availableGrants.length} 条已批准、尚未使用的 RDP 授权`}
-              description={`最早一条 ${formatDateTime(availableGrants[0]?.grant_expires_at ?? '')} 到期；点「使用该授权」即单次消费该服务器上的授权，用后失效。`}
-              action={
-                <Button
-                  size="small"
-                  type="primary"
-                  icon={<DesktopOutlined />}
-                  disabled={!effectiveServerId || Boolean(active)}
-                  onClick={() =>
-                    effectiveServerId &&
-                    handleConnectWithGrant(earliestGrantIdFor(effectiveServerId))
-                  }
-                >
-                  使用该授权
-                </Button>
-              }
+              title={`你有 ${availableGrants.length} 条已批准的 RDP 授权`}
+              description="授权经他人批准后长期有效，管理员可随时撤销；选中对应服务器后点「连接」即可开会话。"
+            />
+          ) : null}
+          {hasGrantForSelected && selectedRdpServer ? (
+            <Alert
+              type="info"
+              showIcon
+              data-testid="rdp-grant-held"
+              title={`你已有「${selectedRdpServer.name}」的 RDP 授权，点「连接」直接开会话`}
             />
           ) : null}
         </Flex>
       </Card>
+
+      <Modal
+        title={selectedRdpServer ? `申请 RDP 授权：${selectedRdpServer.name}` : '申请 RDP 授权'}
+        open={grantModalOpen}
+        // L4（走查 low）：提交中禁止关闭（Esc/遮罩/取消都走 onCancel）——
+        // 失败提示只展示在弹窗里，先关闭会丢失错误反馈。
+        onCancel={() => {
+          if (grantMutation.isPending) {
+            return;
+          }
+          setGrantModalOpen(false);
+        }}
+        okText="提交申请"
+        confirmLoading={grantMutation.isPending}
+        // M5（走查 medium）：交给 Form.submit()（自带校验与收尾），不再手写
+        // validateFields().then(...)——后者在校验失败时留下未处理的 Promise 拒绝。
+        onOk={() => grantForm.submit()}
+      >
+        {/* 00017：申请理由必填（1–500 字，写入审批记录供审批者判断）。 */}
+        <Form<{ reason: string }>
+          form={grantForm}
+          layout="vertical"
+          requiredMark={false}
+          initialValues={{ reason: '' }}
+          onFinish={({ reason }) => {
+            if (!effectiveServerId) {
+              return;
+            }
+            grantMutation.mutate({ serverId: effectiveServerId, reason: reason.trim() });
+          }}
+        >
+          <Form.Item
+            name="reason"
+            label="申请理由"
+            rules={[
+              { required: true, whitespace: true, message: '请填写申请理由' },
+              { max: GRANT_REASON_MAX, message: `申请理由不能超过 ${GRANT_REASON_MAX} 个字符` },
+            ]}
+            extra="说明需要在该服务器上执行的操作与目的，审批者据此判断是否放行；理由会写入审批记录。"
+          >
+            <Input.TextArea
+              rows={4}
+              // 建议：按码点计数（后端按 rune 计数）——Emoji 代理对显示 1 个
+              // 字符，字数显示与表单校验、后端口径一致。
+              count={{ show: true, strategy: countReasonChars, max: GRANT_REASON_MAX }}
+              maxLength={GRANT_REASON_MAX}
+              placeholder="例如：需要登录 win-prod-01 排查 IIS 站点异常，查看事件日志"
+              aria-label="申请理由"
+            />
+          </Form.Item>
+        </Form>
+        {grantError ? (
+          <Alert
+            type="warning"
+            showIcon
+            title={grantError}
+            closable
+            onClose={() => setGrantError(null)}
+          />
+        ) : null}
+      </Modal>
 
       {active ? (
         <Card size="small" style={{ marginBottom: 16 }} styles={{ body: { padding: 12 } }}>
@@ -610,15 +826,7 @@ export default function RdpPage() {
                     setActive(null);
                     setState(null);
                     if (effectiveServerId) {
-                      const { width, height } = parseResolution(resolution);
-                      createMutation.mutate({
-                        serverId: effectiveServerId,
-                        width,
-                        height,
-                        ...(grantApproved && grantServerId === effectiveServerId && grantApprovalId
-                          ? { grantId: grantApprovalId }
-                          : {}),
-                      });
+                      connectWith(effectiveServerId);
                     }
                   }}
                 >
@@ -687,6 +895,14 @@ export default function RdpPage() {
         </Card>
       ) : null}
 
+      {/* 00017：管理员授权管理（权限 user:write；服务端同权限收敛），与
+          终端页同构（../term/GrantAdminPanel）。 */}
+      {canManageGrants ? (
+        <Card size="small" title="授权管理" style={{ marginBottom: 16 }}>
+          <GrantAdminPanel kind="rdp" testId="rdp-grant-admin" />
+        </Card>
+      ) : null}
+
       <Card size="small" title="会话记录">
         {sessionsQuery.isLoading ? (
           <AdminLoading />
@@ -703,6 +919,9 @@ export default function RdpPage() {
             dataSource={sessionsQuery.data ?? []}
             pagination={{ pageSize: 10, hideOnSinglePage: true }}
             locale={{ emptyText: '暂无 RDP 会话' }}
+            // e2e/走查定位锚点：管理员在本页还有「授权管理」表格（行内同样
+            // 出现服务器名），按服务器找会话行必须限定到本表格内部。
+            data-testid="rdp-session-list"
           />
         )}
       </Card>

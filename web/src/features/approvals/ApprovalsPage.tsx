@@ -6,9 +6,9 @@
 // 的请求，服务端强制）。审批时禁止改写命令，需修改请拒绝后由发起人重发。
 //
 // 第 2 轮走查（low）：批准一条终端授权后，该行从 pending 队列消失、
-// 批准者侧再也看不到自己刚做了什么（也不知道授权还在 30 分钟有效期内）。
-// 这里补一个「最近已决策」区块（approved/denied/expired 各取最近一页），
-// 终端授权额外展示有效期与是否已被消费。
+// 批准者侧再也看不到自己刚做了什么。这里补一个「最近已决策」区块
+//（approved/denied/expired 各取最近一页）；00017 起授权长期有效直到管理员
+// 撤销，终端授权额外标注撤销状态（revoked_at）。
 
 import { ReloadOutlined } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
@@ -41,20 +41,20 @@ const decidedApprovalsKey = ['approvals', 'queue', 'decided'] as const;
 /**
  * 已决策审批的简要行（第 2 轮走查 low）。
  *
- * 只渲染可核对的字段：类型、目标、状态、决策时间；终端授权额外标注
- * 「待消费 / 已消费 / 已过期」——批准者能看到自己给的授权是否已被使用，
- * 发起人也能据此确认下一步该去终端页。
+ * 只渲染可核对的字段：类型、目标、状态、决策时间。00017：已批准的终端/RDP
+ * 授权长期有效直到管理员撤销——已撤销（revoked_at 非空）标注撤销时刻；
+ * 被拒绝/已过期的申请不走「长期有效」分支（走查 M1），内容列展示申请理由
+ * 供回看。
  */
 function decidedDescription(approval: Approval): string {
   if (approval.source === 'terminal') {
-    const expires = approval.grant_expires_at ? formatDateTime(approval.grant_expires_at) : '';
-    if (approval.consumed_at) {
-      return `已于 ${formatDateTime(approval.consumed_at)} 消费`;
+    if (approval.revoked_at) {
+      return `已被管理员撤销（${formatDateTime(approval.revoked_at)}）`;
     }
-    if (approval.grant_expires_at && new Date(approval.grant_expires_at).getTime() <= Date.now()) {
-      return `授权已过期${expires ? `（有效期至 ${expires}）` : ''}`;
+    if (approval.status === 'approved') {
+      return '长期有效，管理员可随时撤销';
     }
-    return `待发起人使用${expires ? `，有效期至 ${expires}` : ''}`;
+    return approval.reason || '—';
   }
   if (approval.source === 'policy') {
     return `策略：${approval.policy_from ?? '—'} → ${approval.policy_to ?? '—'}`;
@@ -148,7 +148,13 @@ export default function ApprovalsPage() {
       title: '状态',
       dataIndex: 'status',
       width: 110,
-      render: (_, approval) => <StatusTag status={approval.status} />,
+      render: (_, approval) => (
+        <Space size={4} wrap>
+          <StatusTag status={approval.status} />
+          {/* 00017：撤销不改审批 status（恒 approved），撤销事实单独标记。 */}
+          {approval.revoked_at ? <Tag>已撤销</Tag> : null}
+        </Space>
+      ),
     },
     {
       title: '决策时间',
@@ -273,7 +279,7 @@ export default function ApprovalsPage() {
           title="最近已决策"
           extra={
             <Typography.Text type="secondary">
-              最近 {DECIDED_LIMIT} 条；终端/桌面授权在有效期内仍可被发起人使用
+              最近 {DECIDED_LIMIT} 条；终端/桌面授权批准后长期有效，管理员可随时撤销
             </Typography.Text>
           }
         >
@@ -299,7 +305,7 @@ export default function ApprovalsPage() {
             (approval) => approval.source === 'terminal' && approval.status === 'approved',
           ) ? (
             <Tag color="blue" style={{ marginTop: 8 }}>
-              终端/桌面授权批准后由发起人自行打开会话消费
+              终端/桌面授权批准后由发起人打开会话；长期有效，管理员可随时撤销
             </Tag>
           ) : null}
         </Card>

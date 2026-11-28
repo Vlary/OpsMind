@@ -120,9 +120,10 @@ func TestDisableUserConvergesAwaitingToolCall(t *testing.T) {
 	}
 }
 
-// TestRevokeSessionsExpiresApprovedGrant：吊销会话同样作废「已批准但未
-// 消费」的 terminal grant（re-enable/重新登录后不得凭旧批准开 shell），
-// 并在同一事务写 terminal.grant_expired 审计（走查第 3 轮 high）。
+// TestRevokeSessionsExpiresApprovedGrant：吊销会话同样作废已批准且未撤销
+// 的 terminal grant（00017 起授权不再被消费，含永久授权；re-enable/重新
+// 登录后不得凭旧批准开 shell），并在同一事务写 terminal.grant_expired 审计
+// （走查第 3 轮 high）。
 func TestRevokeSessionsExpiresApprovedGrant(t *testing.T) {
 	env := newTestEnv(t)
 	env.ensureRequester(t)
@@ -149,6 +150,36 @@ func TestRevokeSessionsExpiresApprovedGrant(t *testing.T) {
 	// 审计：terminal 来源的授权走 terminal.grant_expired（与批准/消费同一
 	// 生命周期），与业务行同事务（outbox）。命令类审批走 approval.expired，
 	// 见 TestDisableUserAuditsExpiredApprovals。
+	if n := outboxActionFor(t, env, "terminal.grant_expired", grantID); n != 1 {
+		t.Fatalf("terminal.grant_expired rows for %s = %d, want 1", grantID, n)
+	}
+}
+
+// TestDisableUserExpiresPermanentGrant：00017 永久授权（grant_expires_at=
+// NULL）同样被账号停用收敛——置 expired 并在同一事务写 terminal.grant_expired
+// 审计（授权批准后永久可用，失效只有管理员撤销与账号收敛两条路）。
+func TestDisableUserExpiresPermanentGrant(t *testing.T) {
+	env := newTestEnv(t)
+	env.ensureRequester(t)
+	serverID := "55555555-5555-4555-8555-555555555555"
+	kind := "term"
+	now := time.Now().UTC()
+	grantID := "66666666-6666-4666-8666-666666666666"
+	env.st.mu.Lock()
+	env.st.approvals[grantID] = store.Approval{
+		ID: grantID, Source: "terminal", ServerID: &serverID, ServerName: "web-1",
+		Status: store.ApprovalApproved, RequestedBy: testRequesterID,
+		GrantKind: &kind, RequestedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+	}
+	env.st.mu.Unlock()
+
+	rec := env.do(http.MethodPatch, "/api/users/"+testRequesterID, `{"enabled":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if got := approvalStatus(t, env, grantID); got != store.ApprovalExpired {
+		t.Fatalf("permanent grant after disable = %s, want expired", got)
+	}
 	if n := outboxActionFor(t, env, "terminal.grant_expired", grantID); n != 1 {
 		t.Fatalf("terminal.grant_expired rows for %s = %d, want 1", grantID, n)
 	}
@@ -339,7 +370,7 @@ func TestSingleAdminDegradedMode(t *testing.T) {
 	// 2) 终端 grant 申请 fail-closed（先放一台服务器，让降级门成为
 	// 唯一的拒绝原因，避免把 404 误当成通过）。
 	serverID := addTestServer(t, env)
-	rec = env.do(http.MethodPost, "/api/term/grants", `{"server_id":"`+serverID+`"}`)
+	rec = env.do(http.MethodPost, "/api/term/grants", `{"server_id":"`+serverID+`","reason":"降级回归"}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("term grant in degraded mode = %d body = %s", rec.Code, rec.Body.String())
 	}
@@ -382,7 +413,7 @@ func TestApproverCountsAsSecondApprover(t *testing.T) {
 
 	// 管理员申请终端 grant：放行（创建 pending 审批，202）。
 	serverID := addTestServer(t, env)
-	rec = env.do(http.MethodPost, "/api/term/grants", `{"server_id":"`+serverID+`"}`)
+	rec = env.do(http.MethodPost, "/api/term/grants", `{"server_id":"`+serverID+`","reason":"巡检主机"}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("term grant with approver present = %d body = %s, want 202", rec.Code, rec.Body.String())
 	}

@@ -74,6 +74,10 @@ type memStore struct {
 	// audit_outbox 测试通道（EnqueueAuditOutbox/Pending/Process）。
 	outbox    []store.AuditOutboxEntry
 	outboxSeq int64
+
+	// 00017：管理员已撤销的 grant id 集合（memApprovals 的
+	// GrantAdminStore.RevokeGrant 状态；随 WithTx 快照回滚语义一致）。
+	revokedGrants map[string]struct{}
 }
 
 func newMemStore() *memStore {
@@ -176,7 +180,9 @@ func (r *memApprovals) ExpirePendingByUser(_ context.Context, userID, note strin
 	return expired, nil
 }
 
-// ExpireApprovedGrantsByUser 收敛已批准未消费的 terminal grant（stub）。
+// ExpireApprovedGrantsByUser 收敛已批准且未撤销的 terminal grant（stub）。
+// 00017 起授权不再有「未消费」概念——永久授权同样被账号收敛作废；
+// consumed_at 非空的是 00017 前已消费完的历史行，保持原样不被改写。
 func (r *memApprovals) ExpireApprovedGrantsByUser(_ context.Context, userID, note string, _ time.Time) ([]store.Approval, error) {
 	m := (*memStore)(r)
 	m.mu.Lock()
@@ -184,7 +190,7 @@ func (r *memApprovals) ExpireApprovedGrantsByUser(_ context.Context, userID, not
 	expired := make([]store.Approval, 0, len(m.approvals))
 	for id, ap := range m.approvals {
 		if ap.Source == "terminal" && ap.Status == store.ApprovalApproved &&
-			ap.ConsumedAt == nil && ap.RequestedBy == userID {
+			!m.grantRevokedLocked(id) && ap.ConsumedAt == nil && ap.RequestedBy == userID {
 			ap.Status = store.ApprovalExpired
 			ap.Note = note
 			m.approvals[id] = ap
@@ -194,7 +200,15 @@ func (r *memApprovals) ExpireApprovedGrantsByUser(_ context.Context, userID, not
 	return expired, nil
 }
 
-// ExpireStaleGrants 收敛已批准但已过 grant_expires_at 的 grant（stub）。
+// grantRevokedLocked 报告 grant 是否已被管理员撤销（调用方必须已持锁）。
+func (m *memStore) grantRevokedLocked(id string) bool {
+	_, ok := m.revokedGrants[id]
+	return ok
+}
+
+// ExpireStaleGrants 收敛已批准、未撤销且已过 grant_expires_at 的 grant
+// （stub）。00017 起永久授权 grant_expires_at 为 NULL，天然不在候选集；
+// consumed_at 非空的是 00017 前已消费完的历史行，保持原样不被改写。
 func (r *memApprovals) ExpireStaleGrants(_ context.Context, now time.Time, limit int) ([]store.Approval, error) {
 	m := (*memStore)(r)
 	m.mu.Lock()
@@ -207,7 +221,8 @@ func (r *memApprovals) ExpireStaleGrants(_ context.Context, now time.Time, limit
 		if len(expired) >= limit {
 			break
 		}
-		if ap.Source != "terminal" || ap.Status != store.ApprovalApproved || ap.ConsumedAt != nil {
+		if ap.Source != "terminal" || ap.Status != store.ApprovalApproved || m.grantRevokedLocked(id) ||
+			ap.ConsumedAt != nil {
 			continue
 		}
 		if ap.GrantExpiresAt == nil || ap.GrantExpiresAt.After(now) {
@@ -249,6 +264,8 @@ type memSnapshot struct {
 	tokenHashes                                                             map[string]string
 	outbox                                                                  []store.AuditOutboxEntry
 	outboxSeq                                                               int64
+	// 00017：管理员撤销集合（与 approvals 同一快照语义）。
+	revokedGrants map[string]struct{}
 }
 
 func (m *memStore) snapshotLocked() memSnapshot {
@@ -296,6 +313,12 @@ func (m *memStore) snapshotLocked() memSnapshot {
 		snap.tokenHashes[k] = v
 	}
 	snap.outbox = append([]store.AuditOutboxEntry(nil), m.outbox...)
+	if m.revokedGrants != nil {
+		snap.revokedGrants = make(map[string]struct{}, len(m.revokedGrants))
+		for k := range m.revokedGrants {
+			snap.revokedGrants[k] = struct{}{}
+		}
+	}
 	return snap
 }
 
@@ -335,6 +358,7 @@ func (m *memStore) restoreLocked(snap memSnapshot) {
 	m.tokenHashes = snap.tokenHashes
 	m.outbox = snap.outbox
 	m.outboxSeq = snap.outboxSeq
+	m.revokedGrants = snap.revokedGrants
 }
 
 func (m *memStore) nextID(prefix string) string {
@@ -497,7 +521,9 @@ func (r *memUsers) Create(_ context.Context, p store.CreateUserParams) (store.Us
 	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
 	role := p.Role
 	if role == "" {
-		role = store.RoleOperator
+		// 与生产 pgstore 同兜底（auditor，迁移 00013 列默认、失败关闭）：
+		// 漏传角色只得到只读身份，不静默获得 execute:write。
+		role = store.RoleAuditor
 	}
 	u := store.User{
 		ID: m.nextID("user"), Username: p.Username, PasswordHash: p.PasswordHash,
@@ -1096,6 +1122,37 @@ func (r *memConversations) Get(_ context.Context, id string) (store.Conversation
 	}
 	return c, nil
 }
+
+// CountCascade 与生产 pgstore 同语义：按会话统计将级联删除的消息、工具
+// 调用与审批行数（聚合计数，与行内容无关）。errConversationsGet 注入时
+// 同样失败，供「统计失败不阻止删除」路径测试。
+func (r *memConversations) CountCascade(_ context.Context, id string) (msgs, calls, approvals int64, err error) {
+	m := (*memStore)(r)
+	if m.errConversationsGet != nil {
+		return 0, 0, 0, m.errConversationsGet
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.conversations[id]; !ok {
+		return 0, 0, 0, store.ErrNotFound
+	}
+	for i := range m.messages {
+		if m.messages[i].ConversationID == id {
+			msgs++
+		}
+	}
+	for i := range m.toolCalls {
+		if m.toolCalls[i].ConversationID == id {
+			calls++
+		}
+	}
+	for _, ap := range m.approvals {
+		if ap.ConversationID != nil && *ap.ConversationID == id {
+			approvals++
+		}
+	}
+	return msgs, calls, approvals, nil
+}
 func (r *memConversations) Create(_ context.Context, p store.CreateConversationParams) (store.Conversation, error) {
 	m := (*memStore)(r)
 	m.mu.Lock()
@@ -1416,10 +1473,62 @@ func (r *memApprovals) List(_ context.Context, conversationID string, status sto
 		}
 		out = append(out, ap)
 	}
+	// 与生产 pgstore 同序（requested_at DESC、id DESC）：忠实模拟「最新
+	// N 条」分页语义，测试桩不排序会掩盖「到期老行被新行挤出页外」的
+	// 回归（走查 medium）。
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].RequestedAt.Equal(out[j].RequestedAt) {
+			return out[i].RequestedAt.After(out[j].RequestedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
 	if len(out) > limit {
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// ListExpiredPending 与生产 pgstore 同语义（ApprovalExpiryScanStore）：
+// 按 expires_at ASC、id ASC 返回到期 pending 行（expires_at <= now）的
+// keyset 一页，多取一行产生 next 游标；游标无法定位时返回 ErrInvalid。
+func (r *memApprovals) ListExpiredPending(_ context.Context, now time.Time, cursor string, limit int) ([]store.Approval, string, error) {
+	m := (*memStore)(r)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	all := make([]store.Approval, 0, len(m.approvals))
+	for _, ap := range m.approvals {
+		if ap.Status != store.ApprovalPending || ap.ExpiresAt.After(now) {
+			continue
+		}
+		all = append(all, ap)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].ExpiresAt.Equal(all[j].ExpiresAt) {
+			return all[i].ExpiresAt.Before(all[j].ExpiresAt)
+		}
+		return all[i].ID < all[j].ID
+	})
+	if cursor != "" {
+		found := false
+		for i, it := range all {
+			key := it.ExpiresAt.UTC().Format(time.RFC3339Nano) + "|" + it.ID
+			if key == cursor {
+				all = all[i+1:]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, "", store.ErrInvalid
+		}
+	}
+	next := ""
+	if len(all) > limit {
+		all = all[:limit]
+		last := all[len(all)-1]
+		next = last.ExpiresAt.UTC().Format(time.RFC3339Nano) + "|" + last.ID
+	}
+	return all, next, nil
 }
 func (r *memApprovals) Decide(_ context.Context, p store.DecideApprovalParams) (store.Approval, error) {
 	m := (*memStore)(r)
@@ -1464,16 +1573,20 @@ func (r *memApprovals) Expire(_ context.Context, now time.Time) (int64, error) {
 	return n, nil
 }
 
+// ConsumeGrant 与生产 pgstore 同语义（00017 起为纯查找）：返回当前用户对
+// 目标服务器与类型的一条有效授权（approved + 未撤销 + 未过期 + 非已消费
+// 的历史行），不再写 consumed_at、不再拒绝第二次使用；方法名保留兼容
+// GrantStore 接口。
 func (r *memApprovals) ConsumeGrant(_ context.Context, p store.ConsumeGrantParams) (store.Approval, error) {
 	m := (*memStore)(r)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	match := func(ap store.Approval) error {
+	match := func(ap store.Approval, id string) error {
 		if ap.Source != "terminal" || ap.GrantKind == nil || *ap.GrantKind != p.GrantKind {
 			return store.ErrGrantKindMismatch
 		}
-		if ap.Status != store.ApprovalApproved || ap.ConsumedAt != nil ||
-			ap.GrantExpiresAt == nil || !ap.GrantExpiresAt.After(p.Now) ||
+		if ap.Status != store.ApprovalApproved || m.grantRevokedLocked(id) || ap.ConsumedAt != nil ||
+			(ap.GrantExpiresAt != nil && !ap.GrantExpiresAt.After(p.Now)) ||
 			ap.RequestedBy != p.UserID || ap.ServerID == nil || *ap.ServerID != p.ServerID {
 			return store.ErrGrantUnavailable
 		}
@@ -1484,18 +1597,15 @@ func (r *memApprovals) ConsumeGrant(_ context.Context, p store.ConsumeGrantParam
 		if !ok {
 			return store.Approval{}, store.ErrGrantUnavailable
 		}
-		if err := match(ap); err != nil {
+		if err := match(ap, ap.ID); err != nil {
 			return store.Approval{}, err
 		}
-		now := p.Now
-		ap.ConsumedAt = &now
-		m.approvals[ap.ID] = ap
 		return ap, nil
 	}
-	// 空 id：消费最新一条符合条件（与 postgres ORDER BY decided_at DESC 同义）。
+	// 空 id：取最新一条符合条件（与 postgres ORDER BY decided_at DESC 同义）。
 	var best *store.Approval
-	for _, ap := range m.approvals {
-		if match(ap) != nil {
+	for id, ap := range m.approvals {
+		if match(ap, id) != nil {
 			continue
 		}
 		if best == nil || (ap.DecidedAt != nil && (best.DecidedAt == nil || ap.DecidedAt.After(*best.DecidedAt))) {
@@ -1506,25 +1616,33 @@ func (r *memApprovals) ConsumeGrant(_ context.Context, p store.ConsumeGrantParam
 	if best == nil {
 		return store.Approval{}, store.ErrGrantUnavailable
 	}
-	now := p.Now
-	best.ConsumedAt = &now
-	m.approvals[best.ID] = *best
 	return *best, nil
 }
 
-// ReleaseGrant 与生产 pgstore 同语义：仅回滚本次消费（consumed_at 精确
-// 匹配）且 requested_by=调用者，否则 ErrGrantUnavailable。
-func (r *memApprovals) ReleaseGrant(_ context.Context, p store.ReleaseGrantParams) (store.Approval, error) {
+// RevokeGrant 与生产 pgstore 同语义（00017）：只在 approved 且未撤销、
+// grant_kind 与端点匹配的 source=terminal 行上生效，记录撤销集合；不存在/
+// 未批准/已撤销/类型不匹配返回 ErrGrantUnavailable（与接口契约一致）。
+func (r *memApprovals) RevokeGrant(_ context.Context, p store.RevokeGrantParams) (store.Approval, error) {
 	m := (*memStore)(r)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ap, ok := m.approvals[p.ApprovalID]
-	if !ok || ap.Status != store.ApprovalApproved || ap.ConsumedAt == nil ||
-		!ap.ConsumedAt.Equal(p.ConsumedAt) || ap.RequestedBy != p.UserID {
+	if !ok || ap.Source != "terminal" || ap.Status != store.ApprovalApproved ||
+		m.grantRevokedLocked(p.ApprovalID) ||
+		ap.GrantKind == nil || *ap.GrantKind != p.GrantKind {
 		return store.Approval{}, store.ErrGrantUnavailable
 	}
-	ap.ConsumedAt = nil
-	m.approvals[ap.ID] = ap
+	if m.revokedGrants == nil {
+		m.revokedGrants = make(map[string]struct{})
+	}
+	m.revokedGrants[p.ApprovalID] = struct{}{}
+	// 与生产 RETURNING 同口径：撤销痕迹落在授权行上（审批接口据此区分
+	// 「有效」与「已撤销」展示）。
+	at := p.Now
+	ap.RevokedAt = &at
+	revokedBy := p.RevokedBy
+	ap.RevokedBy = &revokedBy
+	m.approvals[p.ApprovalID] = ap
 	return ap, nil
 }
 
@@ -1546,8 +1664,9 @@ func (r *memApprovals) ExpirePendingGrantsByUser(_ context.Context, userID strin
 	return expired, nil
 }
 
-// ListAvailableGrants 与生产 pgstore 同语义：只返回本人 approved、未消费、
-// 未过期（grant_expires_at > now）的 terminal grant，按最先到期排序。
+// ListAvailableGrants 与生产 pgstore 同语义（00017）：只返回本人 approved、
+// 未撤销、未过期（grant_expires_at 为 NULL=永久或 > now）的 terminal grant，
+// 按最先到期排序（永久授权排后）。
 func (r *memApprovals) ListAvailableGrants(_ context.Context, p store.ListAvailableGrantsParams) ([]store.Approval, error) {
 	if p.UserID == "" {
 		return nil, store.ErrInvalid
@@ -1565,11 +1684,106 @@ func (r *memApprovals) ListAvailableGrants(_ context.Context, p store.ListAvaila
 	m := (*memStore)(r)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	out := r.listGrantsLocked(p, limit)
+	return out, nil
+}
+
+// ListAllGrants 与生产 pgstore 同语义（00017 管理员视图）：UserID 为空时
+// 返回全部用户的有效授权（RequestedBy 非空时按发起人过滤），返回分页结构
+// （总数 + requested_at|id 游标）；其余同 ListAvailableGrants。
+func (r *memApprovals) ListAllGrants(_ context.Context, p store.ListAvailableGrantsParams) (store.GrantListPage, error) {
+	m := (*memStore)(r)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p.UserID != "" {
+		items, err := r.listAvailableGrantsChecked(p)
+		if err != nil {
+			return store.GrantListPage{}, err
+		}
+		return store.GrantListPage{Items: items, Total: int64(len(items))}, nil
+	}
+	if p.GrantKind != "" && p.GrantKind != "term" && p.GrantKind != "rdp" {
+		return store.GrantListPage{}, store.ErrInvalid
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		return store.GrantListPage{}, store.ErrInvalid
+	}
+	// 简化过滤 + 按生产口径排序：requested_at DESC、id DESC（游标翻页）。
+	all := r.listGrantsLocked(store.ListAvailableGrantsParams{
+		GrantKind: p.GrantKind, Now: p.Now, RequestedBy: p.RequestedBy,
+	}, len(m.approvals))
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].RequestedAt.Equal(all[j].RequestedAt) {
+			return all[i].RequestedAt.After(all[j].RequestedAt)
+		}
+		return all[i].ID > all[j].ID
+	})
+	out := store.GrantListPage{Total: int64(len(all))}
+	if p.Cursor != "" {
+		after := ""
+		for i, it := range all {
+			key := it.RequestedAt.UTC().Format(time.RFC3339Nano) + "|" + it.ID
+			if key == p.Cursor {
+				all = all[i+1:]
+				after = p.Cursor
+				break
+			}
+		}
+		if after == "" {
+			return store.GrantListPage{}, store.ErrInvalid
+		}
+	}
+	if len(all) > limit {
+		out.Items = all[:limit]
+		last := out.Items[len(out.Items)-1]
+		out.NextCursor = last.RequestedAt.UTC().Format(time.RFC3339Nano) + "|" + last.ID
+	} else {
+		out.Items = all
+	}
+	if out.Items == nil {
+		out.Items = []store.Approval{}
+	}
+	return out, nil
+}
+
+// listAvailableGrantsChecked 是带 UserID 校验的本人列表（ListAllGrants 的
+// 非空 UserID 分支；调用方已持锁）。
+func (r *memApprovals) listAvailableGrantsChecked(p store.ListAvailableGrantsParams) ([]store.Approval, error) {
+	if p.UserID == "" {
+		return nil, store.ErrInvalid
+	}
+	if p.GrantKind != "" && p.GrantKind != "term" && p.GrantKind != "rdp" {
+		return nil, store.ErrInvalid
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		return nil, store.ErrInvalid
+	}
+	return r.listGrantsLocked(p, limit), nil
+}
+
+// listGrantsLocked 是列表的公共实现（调用方已持锁）：有效 = approved +
+// 未撤销 + 非已消费的历史行 +（grant_expires_at 为 NULL=永久或 > now）。
+func (r *memApprovals) listGrantsLocked(p store.ListAvailableGrantsParams, limit int) []store.Approval {
+	m := (*memStore)(r)
 	out := make([]store.Approval, 0, len(m.approvals))
-	for _, ap := range m.approvals {
+	for id, ap := range m.approvals {
 		if ap.Source != "terminal" || ap.Status != store.ApprovalApproved ||
-			ap.ConsumedAt != nil || ap.GrantExpiresAt == nil ||
-			!ap.GrantExpiresAt.After(p.Now) || ap.RequestedBy != p.UserID {
+			m.grantRevokedLocked(id) || ap.ConsumedAt != nil ||
+			(ap.GrantExpiresAt != nil && !ap.GrantExpiresAt.After(p.Now)) {
+			continue
+		}
+		if p.UserID != "" && ap.RequestedBy != p.UserID {
+			continue
+		}
+		if p.RequestedBy != "" && ap.RequestedBy != p.RequestedBy {
 			continue
 		}
 		if p.GrantKind != "" && (ap.GrantKind == nil || *ap.GrantKind != p.GrantKind) {
@@ -1578,12 +1792,19 @@ func (r *memApprovals) ListAvailableGrants(_ context.Context, p store.ListAvaila
 		out = append(out, ap)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		// NULL（永久授权）排最后：先展示快过期的历史行。
+		if out[i].GrantExpiresAt == nil {
+			return false
+		}
+		if out[j].GrantExpiresAt == nil {
+			return true
+		}
 		return out[i].GrantExpiresAt.Before(*out[j].GrantExpiresAt)
 	})
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out
 }
 
 type memAudit memStore

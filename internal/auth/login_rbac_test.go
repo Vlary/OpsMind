@@ -142,16 +142,17 @@ func TestInviteAndResetTokenLifecycle(t *testing.T) {
 	if !token.ExpiresAt.Equal(now.Add(OneTimeTokenTTL)) {
 		t.Fatalf("expires = %v", token.ExpiresAt)
 	}
-	// 创建者 IP 兑换被拒。
+	// 创建者 IP 兑换被拒。密码故意用弱口令：SELF_REDEEM 判定先于强度策略，
+	// 盗用信号优先返回，不因密码弱被 400 掩盖。
 	if _, _, err := svc.AcceptToken(context.Background(), d.token, "new-pw", "", "203.0.113.9"); !errors.Is(err, ErrSelfRedeem) {
 		t.Fatalf("self redeem = %v", err)
 	}
-	kind, userID, err := svc.AcceptToken(context.Background(), d.token, "new-pw", "邀请用户", "198.51.100.7")
+	kind, userID, err := svc.AcceptToken(context.Background(), d.token, "invitee-pass-42", "邀请用户", "198.51.100.7")
 	if err != nil || kind != store.UserTokenInvite || userID == "" {
 		t.Fatalf("AcceptToken = %q %q %v", kind, userID, err)
 	}
 	invitee := st.users["invitee"]
-	if !invitee.Enabled || invitee.DisplayName != "邀请用户" || !VerifyPassword(invitee.PasswordHash, "new-pw") {
+	if !invitee.Enabled || invitee.DisplayName != "邀请用户" || !VerifyPassword(invitee.PasswordHash, "invitee-pass-42") {
 		t.Fatalf("invitee after accept = %+v", invitee)
 	}
 	// token 单次使用。
@@ -160,7 +161,7 @@ func TestInviteAndResetTokenLifecycle(t *testing.T) {
 	}
 
 	// reset：接受后密码更新并吊销该用户全部会话。
-	session, err := svc.Login(context.Background(), "invitee", "new-pw", "1.1.1.1", "ua")
+	session, err := svc.Login(context.Background(), "invitee", "invitee-pass-42", "1.1.1.1", "ua")
 	if err != nil {
 		t.Fatalf("login before reset: %v", err)
 	}
@@ -170,16 +171,16 @@ func TestInviteAndResetTokenLifecycle(t *testing.T) {
 	if d.kind != store.UserTokenReset || d.email != "invitee@example.com" {
 		t.Fatalf("reset deliverer got %+v", d)
 	}
-	if _, _, err := svc.AcceptToken(context.Background(), d.token, "reset-pw", "", "198.51.100.7"); err != nil {
+	if _, _, err := svc.AcceptToken(context.Background(), d.token, "reset-pass-42", "", "198.51.100.7"); err != nil {
 		t.Fatalf("AcceptToken(reset): %v", err)
 	}
 	if _, err := svc.Authenticate(context.Background(), session.Token); !errors.Is(err, ErrAuthRequired) {
 		t.Fatalf("session survived reset: %v", err)
 	}
-	if !VerifyPassword(st.users["invitee"].PasswordHash, "reset-pw") {
+	if !VerifyPassword(st.users["invitee"].PasswordHash, "reset-pass-42") {
 		t.Fatal("reset password not stored")
 	}
-	if _, err := svc.Login(context.Background(), "invitee", "reset-pw", "1.1.1.1", "ua"); err != nil {
+	if _, err := svc.Login(context.Background(), "invitee", "reset-pass-42", "1.1.1.1", "ua"); err != nil {
 		t.Fatalf("login with reset password: %v", err)
 	}
 }

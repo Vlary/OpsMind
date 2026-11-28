@@ -503,9 +503,12 @@ test('batch：禁止级命令预览 + 双机创建→逐台批准→partial 2/2�
     timeout: 15_000,
   });
 
-  // ② 改安全命令 + 双机目标 → 创建。
-  await commandBox.fill('uptime');
-  await expect(page.getByText('全部目标将直接执行').first()).toBeVisible({ timeout: 15_000 });
+  // ② 改需审批命令 + 双机目标 → 创建（审批减负批：逐台批准的用例用
+  // needs_approval 命令——只读命令在 auto_exec=false 下会直执行，不进审批）。
+  await commandBox.fill('systemctl restart nginx');
+  await expect(page.getByText('每台目标将创建审批，逐台批准后执行').first()).toBeVisible({
+    timeout: 15_000,
+  });
   await page.getByLabel('自然语言描述（可选）').fill('走查r6双机批量');
   await page.getByRole('combobox', { name: '目标服务器' }).click();
   for (const name of ['e2e-fake-host', 'e2e-fake-host-2']) {
@@ -526,7 +529,7 @@ test('batch：禁止级命令预览 + 双机创建→逐台批准→partial 2/2�
 
   const drawer = page.getByRole('dialog');
   await expect(drawer.getByText('批量任务详情')).toBeVisible({ timeout: 30_000 });
-  // 两台均待审批（auto_exec=false）。
+  // 两台均待审批（needs_approval 命令无论 auto_exec 都进审批）。
   await expect(drawer.getByText('待审批').first()).toBeVisible({ timeout: 30_000 });
   await expect(drawer.getByText('待审批').nth(1)).toBeVisible({ timeout: 15_000 });
 
@@ -592,7 +595,7 @@ test('batch：禁止级命令预览 + 双机创建→逐台批准→partial 2/2�
   await jobRow.getByRole('button', { name: /详\s*情/ }).click();
   await expect(drawer.getByText('批量任务详情')).toBeVisible({ timeout: 15_000 });
   await drawer.getByRole('button', { name: /重试失败项（2 台）/ }).click();
-  await expect(commandBox).toHaveValue('uptime', { timeout: 10_000 });
+  await expect(commandBox).toHaveValue('systemctl restart nginx', { timeout: 10_000 });
   await expect(page.getByText(/已用失败的 2 台预填新建表单/)).toBeVisible();
 
   expectCleanConsole(watched, 'batch');

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -82,11 +83,62 @@ func (f *fakeApprovals) List(_ context.Context, conversationID string, status st
 			continue
 		}
 		out = append(out, ap)
-		if limit > 0 && len(out) >= limit {
-			break
+	}
+	// 与生产 pgstore 同序（requested_at DESC、id DESC）：过期扫描旧路径
+	// 依赖「最新一页」语义，测试桩必须忠实模拟排序与截断，否则离线单测
+	// 测不出「到期老行被新行挤出页外」的回归（走查 medium）。
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].RequestedAt.Equal(out[j].RequestedAt) {
+			return out[i].RequestedAt.After(out[j].RequestedAt)
 		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
+}
+
+// ListExpiredPending 与生产 pgstore 同语义（ApprovalExpiryScanStore）：
+// 按 expires_at ASC、id ASC 返回到期 pending 行（expires_at <= now）的
+// keyset 一页，多取一行产生 next 游标；游标无法定位时返回 ErrInvalid。
+func (f *fakeApprovals) ListExpiredPending(_ context.Context, now time.Time, cursor string, limit int) ([]store.Approval, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	all := make([]store.Approval, 0, len(f.items))
+	for _, ap := range f.items {
+		if ap.Status != store.ApprovalPending || ap.ExpiresAt.After(now) {
+			continue
+		}
+		all = append(all, ap)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].ExpiresAt.Equal(all[j].ExpiresAt) {
+			return all[i].ExpiresAt.Before(all[j].ExpiresAt)
+		}
+		return all[i].ID < all[j].ID
+	})
+	if cursor != "" {
+		found := false
+		for i, it := range all {
+			key := it.ExpiresAt.UTC().Format(time.RFC3339Nano) + "|" + it.ID
+			if key == cursor {
+				all = all[i+1:]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, "", store.ErrInvalid
+		}
+	}
+	next := ""
+	if len(all) > limit {
+		all = all[:limit]
+		last := all[len(all)-1]
+		next = last.ExpiresAt.UTC().Format(time.RFC3339Nano) + "|" + last.ID
+	}
+	return all, next, nil
 }
 
 func (f *fakeApprovals) Decide(_ context.Context, p store.DecideApprovalParams) (store.Approval, error) {
@@ -180,6 +232,121 @@ func TestCreatePending(t *testing.T) {
 
 	if _, err := svc.Create(context.Background(), createReq("tc-1")); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate tool_call error = %v, want ErrConflict", err)
+	}
+}
+
+// TestCreateExpiryBySource 「审批减负」批起的来源分档默认有效期：未显式传
+// 过期时间时，policy（没人在盯着等待）与 batch（批量逐台产生）取
+// max(服务 TTL, 30 分钟)（服务 TTL 为默认 120 秒时即 30 分钟），避免
+// 默认 120 秒内没人批准即超时作废；其余来源保持服务 TTL；显式
+// ExpiresAt 仍然原样生效（terminal grant 不走分档）。
+func TestCreateExpiryBySource(t *testing.T) {
+	ap := newFakeApprovals()
+	st := &fakeStore{approvals: ap}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	w := audit.NewWriter(nil, log, time.Now)
+	fixed := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	svc := NewService(st, w, 120*time.Second, func() time.Time { return fixed }, log)
+	ctx := context.Background()
+
+	policyFrom, policyTo := "all", "high"
+	policyAp, err := svc.Create(ctx, CreateRequest{
+		Source: "policy", RiskLevel: "safe", Reason: "widen",
+		RequestedBy: "admin-1", PolicyFrom: &policyFrom, PolicyTo: &policyTo,
+	})
+	if err != nil {
+		t.Fatalf("policy Create: %v", err)
+	}
+	if !policyAp.ExpiresAt.Equal(fixed.Add(longApprovalTTL)) {
+		t.Fatalf("policy expires_at = %v, want %v (+%v)", policyAp.ExpiresAt, fixed.Add(longApprovalTTL), longApprovalTTL)
+	}
+
+	batchAp, err := svc.Create(ctx, CreateRequest{
+		Source: "batch", ServerName: "web-1", Command: "df -h",
+		RiskLevel: "needs_approval", RequestedBy: "op-1",
+	})
+	if err != nil {
+		t.Fatalf("batch Create: %v", err)
+	}
+	if !batchAp.ExpiresAt.Equal(fixed.Add(longApprovalTTL)) {
+		t.Fatalf("batch expires_at = %v, want %v (+%v)", batchAp.ExpiresAt, fixed.Add(longApprovalTTL), longApprovalTTL)
+	}
+
+	// chat/console 未显式传过期时间，保持服务默认 TTL。
+	chatAp, err := svc.Create(ctx, createReq("tc-chat"))
+	if err != nil {
+		t.Fatalf("chat Create: %v", err)
+	}
+	if !chatAp.ExpiresAt.Equal(fixed.Add(120 * time.Second)) {
+		t.Fatalf("chat expires_at = %v, want %v (+120s)", chatAp.ExpiresAt, fixed.Add(120*time.Second))
+	}
+	consoleAp, err := svc.Create(ctx, CreateRequest{
+		Source: "console", ServerName: "web-1", Command: "docker restart app",
+		RiskLevel: "needs_approval", RequestedBy: "op-1",
+	})
+	if err != nil {
+		t.Fatalf("console Create: %v", err)
+	}
+	if !consoleAp.ExpiresAt.Equal(fixed.Add(120 * time.Second)) {
+		t.Fatalf("console expires_at = %v, want %v (+120s)", consoleAp.ExpiresAt, fixed.Add(120*time.Second))
+	}
+
+	// 显式 ExpiresAt 优先于来源分档。
+	explicit := fixed.Add(time.Hour)
+	policyAp2, err := svc.Create(ctx, CreateRequest{
+		Source: "policy", RiskLevel: "safe", Reason: "widen",
+		RequestedBy: "admin-1", PolicyFrom: &policyFrom, PolicyTo: &policyTo,
+		ExpiresAt: explicit,
+	})
+	if err != nil {
+		t.Fatalf("policy Create (explicit): %v", err)
+	}
+	if !policyAp2.ExpiresAt.Equal(explicit) {
+		t.Fatalf("policy expires_at (explicit) = %v, want %v", policyAp2.ExpiresAt, explicit)
+	}
+}
+
+// TestCreateExpiryBySourceRespectsLongerTTL 部署把 AIOPS_APPROVAL_TTL 调得
+// 比 30 分钟长时，policy/batch 的分档默认值取 max(服务 TTL, 30 分钟)——
+// 分档只能抬高下限，不得反被 30 分钟缩短；chat/console 仍用服务 TTL。
+func TestCreateExpiryBySourceRespectsLongerTTL(t *testing.T) {
+	ap := newFakeApprovals()
+	st := &fakeStore{approvals: ap}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	w := audit.NewWriter(nil, log, time.Now)
+	fixed := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	svc := NewService(st, w, 2*time.Hour, func() time.Time { return fixed }, log)
+	ctx := context.Background()
+
+	policyFrom, policyTo := "all", "high"
+	policyAp, err := svc.Create(ctx, CreateRequest{
+		Source: "policy", RiskLevel: "safe", Reason: "widen",
+		RequestedBy: "admin-1", PolicyFrom: &policyFrom, PolicyTo: &policyTo,
+	})
+	if err != nil {
+		t.Fatalf("policy Create: %v", err)
+	}
+	if !policyAp.ExpiresAt.Equal(fixed.Add(2 * time.Hour)) {
+		t.Fatalf("policy expires_at = %v, want %v（服务 TTL 2h 不被 30 分钟缩短）", policyAp.ExpiresAt, fixed.Add(2*time.Hour))
+	}
+
+	batchAp, err := svc.Create(ctx, CreateRequest{
+		Source: "batch", ServerName: "web-1", Command: "df -h",
+		RiskLevel: "needs_approval", RequestedBy: "op-1",
+	})
+	if err != nil {
+		t.Fatalf("batch Create: %v", err)
+	}
+	if !batchAp.ExpiresAt.Equal(fixed.Add(2 * time.Hour)) {
+		t.Fatalf("batch expires_at = %v, want %v（服务 TTL 2h 不被 30 分钟缩短）", batchAp.ExpiresAt, fixed.Add(2*time.Hour))
+	}
+
+	chatAp, err := svc.Create(ctx, createReq("tc-long-ttl"))
+	if err != nil {
+		t.Fatalf("chat Create: %v", err)
+	}
+	if !chatAp.ExpiresAt.Equal(fixed.Add(2 * time.Hour)) {
+		t.Fatalf("chat expires_at = %v, want %v（非分档来源用服务 TTL）", chatAp.ExpiresAt, fixed.Add(2*time.Hour))
 	}
 }
 

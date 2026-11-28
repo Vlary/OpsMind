@@ -399,11 +399,17 @@ type Approval struct {
 	Legacy bool `json:"legacy"`
 	// BreakGlass 仅主机侧 `aiops break-glass` 可置 true。
 	BreakGlass bool `json:"break_glass"`
-	// 00012：JIT 终端/RDP grant（source=terminal 必填 grant_kind +
-	// grant_expires_at；consumed_at 为单次消费时间）。
+	// 00012：JIT 终端/RDP grant。source=terminal 必填 grant_kind；
+	// 00017 起批准后永久有效、可撤销（管理员 revoked_at / 账号收敛），
+	// grant_expires_at 为 NULL=永久（非空仅存于 00017 前的历史行）；
+	// consumed_at 是 00017 前单次消费的时间戳，新行恒 NULL、不再消费。
 	GrantKind      *string    `json:"grant_kind"`
 	GrantExpiresAt *time.Time `json:"grant_expires_at"`
 	ConsumedAt     *time.Time `json:"consumed_at"`
+	// 00017：管理员撤销痕迹。RevokedAt 非 nil 即已撤销（审批接口据此区分
+	// 「有效」与「已撤销」展示）；RevokedBy 撤销人 id，账号删除后为 nil。
+	RevokedAt *time.Time `json:"revoked_at"`
+	RevokedBy *string    `json:"revoked_by"`
 	// 00012：全局审批门限变更请求（source=policy）的不可变目标。
 	PolicyFrom *string `json:"policy_from"`
 	PolicyTo   *string `json:"policy_to"`

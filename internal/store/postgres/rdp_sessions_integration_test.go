@@ -229,3 +229,80 @@ func TestRdpSessionsConstraints(t *testing.T) {
 		t.Fatalf("invalid ended_reason = %v, want ErrInvalid", err)
 	}
 }
+
+// TestRdpSessionGrantRevokeChain 00017：撤销授权断开会话所依赖的
+// postgres 链条——SetGrantID 补写 → List(active+GrantID) 按 grant 命中
+// → Close 落 grant_revoked。List 的 limit 必须在 pageLimit 上限（200）
+// 之内：收敛类常量 RevokeBatchSize（500）会被 ErrInvalid 拒绝，撤销
+// 静默失效（httpapi/rdpx CloseByGrant 的 e2e 实测缺陷）。
+func TestRdpSessionGrantRevokeChain(t *testing.T) {
+	cleanRdpTables(t)
+	ctx := context.Background()
+	user := mustUser(t)
+	server := mustRdpServer(t, "rdp-grant-host")
+	approver, err := testDB.Users().Create(ctx, store.CreateUserParams{
+		Username:     "approver-rdp",
+		PasswordHash: "$2a$12$abcdefghijklmnopqrstuv",
+		Role:         store.RoleAdmin,
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatalf("create approver: %v", err)
+	}
+
+	kind := "rdp"
+	now := time.Now().UTC()
+	grant, err := testDB.Approvals().Create(ctx, store.CreateApprovalParams{
+		Source: "terminal", ServerID: &server.ID, ServerName: server.Name,
+		Command: "", RiskLevel: "safe", GrantKind: &kind,
+		ExpiresAt: now.Add(30 * time.Minute), CreatedAt: now, RequestedBy: user.ID,
+	})
+	if err != nil {
+		t.Fatalf("create grant approval: %v", err)
+	}
+	if _, err := testDB.Approvals().Decide(ctx, store.DecideApprovalParams{
+		ID: grant.ID, Status: store.ApprovalApproved, DecidedBy: approver.ID, DecidedAt: now,
+	}); err != nil {
+		t.Fatalf("decide grant: %v", err)
+	}
+
+	session, err := testDB.RdpSessions().Create(ctx, store.CreateRdpSessionParams{
+		ServerID: server.ID, UserID: user.ID, Width: 1280, Height: 800, DPI: 96,
+		StartedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	gs := testDB.RdpSessions().(store.RdpSessionGrantStore)
+	if err := gs.SetGrantID(ctx, session.ID, grant.ID); err != nil {
+		t.Fatalf("SetGrantID: %v", err)
+	}
+
+	got, err := testDB.RdpSessions().Get(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if got.GrantID != grant.ID {
+		t.Fatalf("grant_id after SetGrantID = %q, want %q", got.GrantID, grant.ID)
+	}
+
+	rows, err := testDB.RdpSessions().List(ctx, store.InteractiveSessionFilter{
+		Status: store.SessionActive, GrantID: grant.ID, Limit: 200,
+	})
+	if err != nil {
+		t.Fatalf("list by grant: %v", err)
+	}
+	if len(rows) != 1 || rows[0].ID != session.ID {
+		t.Fatalf("list by grant = %d rows, want exactly the session", len(rows))
+	}
+
+	closed, err := testDB.RdpSessions().Close(ctx, store.CloseInteractiveSessionParams{
+		ID: session.ID, Reason: "grant_revoked", EndedAt: now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if closed.EndedReason != "grant_revoked" {
+		t.Fatalf("ended_reason = %q, want grant_revoked", closed.EndedReason)
+	}
+}

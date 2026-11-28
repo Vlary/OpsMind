@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -322,7 +323,8 @@ func (s *Service) Logout(ctx context.Context, rawToken string) error {
 // ChangePasswordAudited，让审计与密码/会话变更同事务提交。
 //
 // 旧密码错误返回 ErrInvalidCredentials；新密码为空或超过 72 字节返回
-// ErrPasswordInvalid（bcrypt 超限的密码此后无法通过校验，须在此拒绝）。
+// ErrPasswordInvalid（bcrypt 超限的密码此后无法通过校验，须在此拒绝）；
+// 其余强度要求由 ValidateNewPassword 在凭据验证之后执行。
 func (s *Service) ChangePassword(ctx context.Context, userID, oldPassword, newPassword string) error {
 	_, err := s.ChangePasswordAudited(ctx, userID, oldPassword, newPassword, nil)
 	return err
@@ -350,6 +352,17 @@ func (s *Service) ChangePasswordAudited(ctx context.Context, userID, oldPassword
 	}
 	if !VerifyPassword(user.PasswordHash, oldPassword) {
 		return false, ErrInvalidCredentials
+	}
+	// 强度校验放在旧密码验证之后：错误旧密码仍统一 401，弱密码只在凭据
+	// 通过后才拒绝（契约 12.6；此前只校验非空与 72 字节上限）。
+	//
+	// 新密码等于当前密码同样拒绝：离线重置打印的随机密码满足策略，允许
+	// 原样重设会让 must_change_password 形同虚设（密码没换，等于没改）。
+	if VerifyPassword(user.PasswordHash, newPassword) {
+		return false, &PasswordPolicyError{Reason: "新密码不能与当前密码相同"}
+	}
+	if err := ValidateNewPassword(newPassword, user.Username); err != nil {
+		return false, err
 	}
 	hash, err := HashPassword(newPassword)
 	if err != nil {
@@ -405,19 +418,27 @@ var bcryptGenerate = func(password []byte, cost int) ([]byte, error) {
 	return generateBcrypt(password, cost)
 }
 
-// randomPassword 生成 n 字符的 URL-safe 随机密码。
+// randomPassword 生成 n 字符的 URL-safe 随机密码。base64url 字母表虽含
+// 数字，但整串无数字的概率约 (52/64)^n 并不为零——密码策略要求同时含
+// 字母与数字，EnsureAdmin 打印出来的初始密码必须一次通过（否则用户改密
+// 时才发现初始密码本身不合规），这里重生成直到含数字。
 func randomPassword(n int) (string, error) {
+	const digits = "0123456789"
 	rawLen := (n*6 + 7) / 8 // 每个 base64url 字符承载 6 bit
 	if rawLen < 16 {
 		rawLen = 16
 	}
 	buf := make([]byte, rawLen)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("auth: generate admin password: %w", err)
+	for {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("auth: generate admin password: %w", err)
+		}
+		out := base64.RawURLEncoding.EncodeToString(buf)
+		if len(out) > n {
+			out = out[:n]
+		}
+		if strings.ContainsAny(out, digits) {
+			return out, nil
+		}
 	}
-	out := base64.RawURLEncoding.EncodeToString(buf)
-	if len(out) > n {
-		out = out[:n]
-	}
-	return out, nil
 }
